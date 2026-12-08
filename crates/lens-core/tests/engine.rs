@@ -1,0 +1,312 @@
+//! The capture pipeline end to end, against a fake platform reader.
+
+use lens_core::config::AppConfig;
+use lens_core::engine::Engine;
+use lens_core::platform::{AppInfo, FieldRead, FocusInfo, Limits, Reader, Signal, SignalKind, WindowRead};
+use lens_core::store::{HitKind, Store};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+#[derive(Default)]
+struct Fake {
+    app: Option<AppInfo>,
+    window: Option<WindowRead>,
+    field: Option<FieldRead>,
+    idle: f64,
+    mic: bool,
+}
+
+#[derive(Clone, Default)]
+struct FakeReader(Rc<RefCell<Fake>>);
+
+impl Reader for FakeReader {
+    fn frontmost(&self) -> Option<AppInfo> {
+        self.0.borrow().app.clone()
+    }
+    fn read_window(&self, _app: &AppInfo, _limits: &Limits) -> Option<WindowRead> {
+        self.0.borrow().window.clone()
+    }
+    fn focused_field(&self, _app: &AppInfo) -> Option<FieldRead> {
+        self.0.borrow().field.clone()
+    }
+    fn idle_seconds(&self) -> f64 {
+        self.0.borrow().idle
+    }
+    fn in_call(&self) -> bool {
+        self.0.borrow().mic
+    }
+}
+
+fn app(pid: i32, bundle: &str, name: &str) -> AppInfo {
+    AppInfo { pid, bundle_id: bundle.into(), name: name.into() }
+}
+fn safari() -> AppInfo {
+    app(1, "com.apple.Safari", "Safari")
+}
+fn notes() -> AppInfo {
+    app(2, "com.apple.Notes", "Notes")
+}
+fn window(title: &str, url: Option<&str>, lines: &[&str]) -> WindowRead {
+    let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+    WindowRead { title: title.into(), url: url.map(Into::into), lines_without_focused: lines.clone(), lines, ..Default::default() }
+}
+fn composer() -> FocusInfo {
+    FocusInfo { role: "AXTextArea".into(), subrole: None, name: Some("Message".into()), path: "AXWindow > AXGroup > AXTextArea".into() }
+}
+
+fn setup() -> (tempfile::TempDir, FakeReader, Engine<FakeReader>) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("lens.db")).unwrap();
+    let reader = FakeReader::default();
+    let engine = Engine::new(reader.clone(), store, AppConfig::default());
+    (dir, reader, engine)
+}
+
+fn sig(kind: SignalKind, pid: i32, at: f64) -> Signal {
+    Signal { kind, pid, at }
+}
+
+fn kinds(e: &Engine<FakeReader>) -> Vec<String> {
+    e.store().events(0.0, f64::MAX, 1000).unwrap().into_iter().map(|e| e.kind).collect()
+}
+
+#[test]
+fn app_switch_records_snapshot_events_and_dwell() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(window("Pricing - Acme", Some("https://acme.com/pricing"), &["Acme pricing", "Pilot 5k"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 100.0), 100.0);
+    assert!(e.next_wakeup(100.0) <= 100.15 + 1e-9);
+    e.tick(100.1);
+    assert_eq!(e.store().status().unwrap().snapshot_count, 0, "debounce not elapsed yet");
+    e.tick(100.2);
+    assert_eq!(e.store().status().unwrap().snapshot_count, 1);
+
+    r.0.borrow_mut().app = Some(notes());
+    r.0.borrow_mut().window = Some(window("Q1 plan", None, &["Call Anna Monday"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 2, 105.0), 105.0);
+    e.tick(105.2);
+
+    assert_eq!(kinds(&e), ["app_switch", "surface_enter", "snapshot", "app_switch", "surface_enter", "snapshot"]);
+    let evs = e.store().events(0.0, f64::MAX, 100).unwrap();
+    assert_eq!(evs[1].dwell_s, Some(5.0));
+    assert_eq!(evs[1].url.as_deref(), Some("https://acme.com/pricing"));
+    assert_eq!(evs[4].dwell_s, None);
+    assert_eq!(e.store().recent(0.0, 10).unwrap()[1].trigger, "app_switch");
+    assert_eq!(e.store().search("pilot", 10).unwrap().len(), 1);
+    assert_eq!(e.store().search("Anna", 10).unwrap().len(), 1);
+    let dwell = e.store().dwell_by_surface(0.0).unwrap();
+    assert!(dwell.iter().any(|d| d.window_title == "Pricing - Acme" && d.seconds == 5.0));
+}
+
+#[test]
+fn denied_app_pauses_without_naming_it_or_storing_text() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(window("Docs", Some("https://docs.example.com"), &["Some docs"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 10.0), 10.0);
+    e.tick(10.2);
+    r.0.borrow_mut().app = Some(app(3, "com.1password.1password", "1Password"));
+    r.0.borrow_mut().window = Some(window("Vault", None, &["secret vault entry"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 3, 20.0), 20.0);
+    e.tick(20.2);
+
+    assert!(e.store().search("vault", 10).unwrap().is_empty());
+    let evs = e.store().events(0.0, f64::MAX, 100).unwrap();
+    let last = evs.last().unwrap();
+    assert_eq!(last.kind, "paused");
+    assert_eq!(last.bundle_id, None);
+    assert_eq!(last.detail["reason"], "app denied");
+    assert_eq!(evs.iter().find(|x| x.kind == "surface_enter").unwrap().dwell_s, Some(10.0));
+}
+
+#[test]
+fn typing_is_tracked_as_edits_with_events_in_order() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(notes());
+    r.0.borrow_mut().window = Some(window("Anna", None, &["Anna: can you send the deck?"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 2, 100.0), 100.0);
+    e.tick(100.2);
+
+    r.0.borrow_mut().field = Some(FieldRead { focus: composer(), value: String::new() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 2, 110.0), 110.0);
+    for (at, v) in [(111.0, "See you"), (112.0, "See you Monday, we can do 30% off"), (112.5, "See you Monday"), (113.0, "")] {
+        r.0.borrow_mut().field.as_mut().unwrap().value = v.into();
+        e.on_signal(&sig(SignalKind::ValueChanged, 2, at), at);
+    }
+    e.tick(113.5);
+
+    let edits = e.store().recent_edits(0.0, 10).unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!((edits[0].after.as_str(), edits[0].outcome.as_str()), ("See you Monday", "cleared"));
+    assert_eq!(edits[0].deleted_fragments, vec![", we can do 30% off".to_string()]);
+
+    let evs = e.store().events(0.0, f64::MAX, 100).unwrap();
+    let end = evs.iter().find(|x| x.kind == "typing_end").expect("typing_end");
+    assert_eq!(end.detail["outcome"], "cleared");
+    let before: Vec<String> = e.store().events_before(end.id, 120.0).unwrap().into_iter().map(|x| x.kind).collect();
+    assert!(before.ends_with(&["text_focus".to_string(), "typing_start".to_string()]), "{before:?}");
+    let hits = e.store().search("Monday", 10).unwrap();
+    assert!(hits.iter().any(|h| h.kind == HitKind::Edit));
+}
+
+#[test]
+fn poll_fallback_captures_without_events_and_dedupes() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(window("A", Some("https://a.com"), &["first"]));
+    e.tick(100.0);
+    e.tick(101.5);
+    e.tick(103.0);
+    let rows = e.store().recent(0.0, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].trigger.as_str(), rows[0].duration, rows[0].sightings), ("poll", 3.0, 1));
+    assert_eq!(kinds(&e), ["app_switch", "surface_enter", "snapshot"]);
+
+    r.0.borrow_mut().window = Some(window("A", Some("https://a.com"), &["second"]));
+    e.tick(103.5);
+    assert_eq!(e.store().status().unwrap().snapshot_count, 1, "poll interval not elapsed");
+    e.tick(104.6);
+    assert_eq!(e.store().status().unwrap().snapshot_count, 2);
+}
+
+#[test]
+fn idle_user_pauses_polling_once() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(window("A", Some("https://a.com"), &["first"]));
+    e.tick(100.0);
+    r.0.borrow_mut().idle = 500.0;
+    r.0.borrow_mut().window = Some(window("A", Some("https://a.com"), &["changed while away"]));
+    e.tick(102.0);
+    e.tick(104.0);
+    assert_eq!(e.store().status().unwrap().snapshot_count, 1);
+    assert_eq!(kinds(&e).iter().filter(|k| *k == "paused").count(), 1);
+}
+
+#[test]
+fn a_call_is_not_idle_even_without_keyboard_or_mouse() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(window("Meet - Weekly sync", Some("https://meet.google.com/abc"), &["Anna is presenting"]));
+    e.tick(100.0);
+    // Ten minutes listening on a call: no input, but the microphone is in use.
+    r.0.borrow_mut().idle = 600.0;
+    r.0.borrow_mut().mic = true;
+    r.0.borrow_mut().window = Some(window("Meet - Weekly sync", Some("https://meet.google.com/abc"), &["Slide 4: pricing"]));
+    e.tick(102.0);
+    assert_eq!(e.store().status().unwrap().snapshot_count, 2, "keeps capturing during the call");
+    assert_eq!(kinds(&e).iter().filter(|k| *k == "paused").count(), 0);
+}
+
+#[test]
+fn default_config_captures_any_app_except_denied_ones() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(app(7, "ru.keepcoder.Telegram", "Telegram"));
+    r.0.borrow_mut().window = Some(window("Anna", None, &["see you at 3"]));
+    e.tick(100.0);
+    assert_eq!(e.store().search("see you", 10).unwrap().len(), 1, "apps are not limited to a short list");
+    // The lock screen and password prompts are never read.
+    for (pid, bundle) in [(8, "com.apple.loginwindow"), (9, "com.apple.SecurityAgent")] {
+        r.0.borrow_mut().app = Some(app(pid, bundle, "system"));
+        r.0.borrow_mut().window = Some(window("Password", None, &["hunter2"]));
+        e.on_signal(&sig(SignalKind::AppActivated, pid, 110.0 + pid as f64), 110.0 + pid as f64);
+        e.tick(110.5 + pid as f64);
+    }
+    assert!(e.store().search("hunter2", 10).unwrap().is_empty());
+}
+
+#[test]
+fn a_page_still_loading_is_not_stored_until_it_settles() {
+    let (_d, r, mut e) = setup();
+    let mut w = window("Loading…", Some("https://a.com"), &["half"]);
+    w.loading = true;
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(w);
+    e.on_signal(&sig(SignalKind::TitleChanged, 1, 100.0), 100.0);
+    e.tick(100.2);
+    assert_eq!(e.store().status().unwrap().snapshot_count, 0, "no half-loaded page stored");
+    // Loaded 0.3 s later: the retry stores the finished page once.
+    r.0.borrow_mut().window = Some(window("Pricing", Some("https://a.com/pricing"), &["Team: 15 EUR per seat"]));
+    e.tick(100.7);
+    assert_eq!(e.store().status().unwrap().snapshot_count, 1);
+    assert_eq!(e.store().search("seat", 10).unwrap().len(), 1);
+}
+
+#[test]
+fn a_page_that_never_finishes_loading_is_stored_after_three_seconds() {
+    let (_d, r, mut e) = setup();
+    let mut w = window("Live feed", Some("https://feed.example"), &["streaming update"]);
+    w.loading = true;
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(w);
+    e.on_signal(&sig(SignalKind::LoadComplete, 1, 100.0), 100.0);
+    let mut t = 100.2;
+    while t < 104.0 {
+        e.tick(t);
+        t += 0.2;
+    }
+    assert_eq!(e.store().status().unwrap().snapshot_count, 1, "stored once the wait runs out");
+}
+
+#[test]
+fn secrets_are_redacted_and_private_windows_skipped() {
+    let (_d, r, mut e) = setup();
+    let key = ["sk-", "proj-", &"aB3x".repeat(12)].concat();
+    r.0.borrow_mut().app = Some(notes());
+    r.0.borrow_mut().window = Some(window("Keys", None, &[&format!("OPENAI_API_KEY {key}")]));
+    e.tick(100.0);
+    let text = &e.store().recent(0.0, 10).unwrap()[0].text;
+    assert!(!text.contains(&key) && text.contains("[REDACTED:openai_key]"));
+
+    let mut w = window("Private page", Some("https://x.com"), &["private stuff"]);
+    w.is_private = true;
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(w);
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 110.0), 110.0);
+    e.tick(110.2);
+    assert!(e.store().search("private stuff", 10).unwrap().is_empty());
+    assert_eq!(e.store().events(0.0, f64::MAX, 100).unwrap().last().unwrap().detail["reason"], "private window");
+}
+
+#[test]
+fn password_fields_are_never_recorded() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(window("Login", Some("https://a.com/login"), &["Sign in"]));
+    e.tick(100.0);
+    let secure = FocusInfo { role: "AXTextField".into(), subrole: Some("AXSecureTextField".into()), name: Some("Password".into()), path: "AXWindow > AXTextField".into() };
+    r.0.borrow_mut().field = Some(FieldRead { focus: secure, value: String::new() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 1, 101.0), 101.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "hunter2".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 1, 102.0), 102.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "hunter22".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 1, 103.0), 103.0);
+    e.tick(104.0);
+    assert!(e.store().recent_edits(0.0, 10).unwrap().is_empty());
+    assert!(!kinds(&e).contains(&"text_focus".to_string()));
+}
+
+#[test]
+fn user_pause_stops_capture_and_typing_until_resumed() {
+    let (_d, r, mut e) = setup();
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    e.set_pause_flag(flag.clone());
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(window("Private stuff", None, &["do not record this"]));
+    r.0.borrow_mut().field = Some(FieldRead { focus: composer(), value: "secret draft".into() });
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 10.0), 10.0);
+    e.on_signal(&sig(SignalKind::ValueChanged, 1, 10.1), 10.1);
+    e.tick(11.5);
+    e.tick(13.0);
+    assert!(e.store().search("record", 10).unwrap().is_empty());
+    assert_eq!(e.store().status().unwrap().edit_count, 0);
+    let paused: Vec<_> = e.store().events(0.0, f64::MAX, 100).unwrap().into_iter().filter(|x| x.kind == "paused").collect();
+    assert_eq!(paused.len(), 1, "logged once, not on every tick");
+    assert_eq!(paused[0].detail["reason"], "paused by user");
+
+    flag.store(false, std::sync::atomic::Ordering::Relaxed);
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 20.0), 20.0);
+    e.tick(20.2);
+    assert_eq!(e.store().search("record", 10).unwrap().len(), 1, "captures again after resume");
+}

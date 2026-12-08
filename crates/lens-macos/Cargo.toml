@@ -1,0 +1,16 @@
+[package]
+name = "lens-macos"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lens-core.workspace = true
+objc2.workspace = true
+block2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSNotification", "NSString", "NSDictionary", "NSOperation", "block2", "NSDate", "NSTimer", "NSTimeZone", "NSArray", "NSPredicate", "NSURL", "NSError", "NSObject", "NSData", "NSURLRequest", "NSDistributedNotificationCenter", "NSGeometry"] }
+objc2-app-kit = { workspace = true, features = ["NSWorkspace", "NSRunningApplication", "NSApplication", "NSResponder", "NSPasteboard", "NSPasteboardItem", "NSSound", "NSAnimationContext", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSMenu", "NSMenuItem", "NSImage", "NSPanel", "NSWindow", "NSTextField", "NSImageView", "NSBox", "NSColor", "NSEvent", "NSScreen", "NSGraphics", "NSCell", "NSTitlebarAccessoryViewController", "NSViewController", "NSBitmapImageRep", "NSImageRep", "NSGraphicsContext", "NSWindowController", "NSAppearance"] }
+objc2-web-kit = { workspace = true, features = ["WKWebView", "WKWebViewConfiguration", "objc2-app-kit"] }
+objc2-core-foundation = { workspace = true, features = ["CFArray", "CFString", "CFURL", "CFNumber", "CFRunLoop", "CFDictionary"] }
+objc2-application-services = { workspace = true, features = ["AXUIElement", "AXError", "AXValue", "HIServices", "libc"] }
+serde_json.workspace = true

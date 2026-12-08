@@ -1,0 +1,771 @@
+//! Local memory in SQLite.
+//!
+//! - `surfaces`: places (app + window title + URL), with total dwell time.
+//! - `snapshots`: deduplicated window text per surface, with sightings and viewing time.
+//! - `edits`: typing sessions (before, after, typed-then-deleted).
+//! - `events`: append-only log of what happened, in order (app switch, surface enter with dwell,
+//!   text focus, typing start/end, new snapshot, paused).
+//! - `snapshots_fts`, `edits_fts`: FTS5 indexes whose rowid equals the source row id.
+
+use crate::edits::EditSession;
+use crate::normalize::surface_key;
+use crate::privacy::SurfaceInfo;
+use crate::sighting::{SightingStats, SightingTracker};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub type Result<T> = std::result::Result<T, rusqlite::Error>;
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// One observation of a window, already filtered and redacted.
+#[derive(Debug, Clone)]
+pub struct SnapshotInput {
+    pub surface: SurfaceInfo,
+    pub text: String,
+    /// Hash of the content without the focused editable field, so typing does not mint new rows.
+    pub stable_hash: String,
+    pub focused_role: Option<String>,
+    pub focused_name: Option<String>,
+    pub focused_path: Option<String>,
+    /// What caused the capture (see `debounce::Trigger`).
+    pub trigger: String,
+    /// When the triggering event arrived (epoch seconds); used for latency.
+    pub trigger_at: f64,
+    /// Time spent reading the accessibility tree.
+    pub capture_ms: f64,
+    pub redactions: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RecordResult {
+    pub snapshot_id: i64,
+    pub surface_id: i64,
+    pub is_new: bool,
+    pub text_changed: bool,
+    pub stats: SightingStats,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewEvent {
+    pub at: f64,
+    pub kind: String,
+    pub bundle_id: Option<String>,
+    pub app_name: Option<String>,
+    pub surface_id: Option<i64>,
+    pub snapshot_id: Option<i64>,
+    pub edit_id: Option<i64>,
+    pub detail: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SnapshotRow {
+    pub id: i64,
+    pub app_name: String,
+    pub bundle_id: String,
+    pub window_title: String,
+    pub url: Option<String>,
+    pub text: String,
+    pub first_seen: f64,
+    pub last_seen: f64,
+    pub duration: f64,
+    pub sightings: i64,
+    pub focused_role: Option<String>,
+    pub focused_name: Option<String>,
+    pub focused_path: Option<String>,
+    pub trigger: String,
+    pub latency_ms: f64,
+}
+
+/// One period's summary bullets and when they were written.
+#[derive(Debug, Clone)]
+pub struct Digest {
+    pub bullets: Vec<String>,
+    pub model: String,
+    pub cached: crate::digest::Cached,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EditRow {
+    pub id: i64,
+    pub app_name: String,
+    pub window_title: String,
+    pub url: Option<String>,
+    pub field_role: Option<String>,
+    pub before: String,
+    pub after: String,
+    pub deleted_fragments: Vec<String>,
+    pub edit_count: i64,
+    pub outcome: String,
+    pub started_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventRow {
+    pub id: i64,
+    pub at: f64,
+    pub kind: String,
+    pub bundle_id: Option<String>,
+    pub app_name: Option<String>,
+    pub surface_id: Option<i64>,
+    pub window_title: Option<String>,
+    pub url: Option<String>,
+    pub snapshot_id: Option<i64>,
+    pub edit_id: Option<i64>,
+    pub dwell_s: Option<f64>,
+    pub detail: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DwellRow {
+    pub app_name: String,
+    pub window_title: String,
+    pub url: Option<String>,
+    pub seconds: f64,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HitKind {
+    Snapshot,
+    Edit,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    pub kind: HitKind,
+    pub id: i64,
+    pub app_name: String,
+    pub window_title: String,
+    pub url: Option<String>,
+    pub last_seen: f64,
+    pub snippet: String,
+    pub rank: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct StoreStatus {
+    pub snapshot_count: i64,
+    pub edit_count: i64,
+    pub event_count: i64,
+    pub surface_count: i64,
+    pub last_snapshot_at: Option<f64>,
+    pub last_edit_at: Option<f64>,
+    pub meta: BTreeMap<String, String>,
+}
+
+/// Turns free text into a safe FTS5 query: each word becomes a quoted term (implicit AND);
+/// a trailing * keeps prefix search. Operators and punctuation lose their FTS meaning.
+pub fn fts_query(input: &str) -> Option<String> {
+    let cleaned: String = input.chars().map(|c| if c.is_alphanumeric() || c == '*' { c } else { ' ' }).collect();
+    let terms: Vec<String> = cleaned
+        .split_whitespace()
+        .filter_map(|raw| {
+            let word = raw.replace('*', "");
+            (!word.is_empty()).then(|| format!("\"{word}\"{}", if raw.ends_with('*') { "*" } else { "" }))
+        })
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+pub struct Store {
+    conn: Connection,
+    tracker: SightingTracker,
+    /// The surface of the last snapshot: (id, bundle id, url, when). A URL whose query only
+    /// evolved from it within the continuity gap stays on that surface.
+    last_surface: Option<(i64, String, String, f64)>,
+}
+
+const SCHEMA: &str = r#"
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS surfaces(
+    id INTEGER PRIMARY KEY,
+    surface_key TEXT NOT NULL UNIQUE,
+    bundle_id TEXT NOT NULL,
+    app_name TEXT NOT NULL,
+    window_title TEXT NOT NULL,
+    url TEXT,
+    is_browser INTEGER NOT NULL DEFAULT 0,
+    first_seen_at REAL NOT NULL,
+    last_seen_at REAL NOT NULL,
+    total_dwell_s REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS snapshots(
+    id INTEGER PRIMARY KEY,
+    surface_id INTEGER NOT NULL REFERENCES surfaces(id),
+    stable_hash TEXT NOT NULL,
+    text TEXT NOT NULL,
+    char_count INTEGER NOT NULL,
+    focused_role TEXT,
+    focused_name TEXT,
+    focused_path TEXT,
+    first_seen_at REAL NOT NULL,
+    last_seen_at REAL NOT NULL,
+    duration_s REAL NOT NULL DEFAULT 0,
+    sighting_count INTEGER NOT NULL DEFAULT 1,
+    trigger TEXT NOT NULL,
+    trigger_at REAL NOT NULL,
+    stored_at REAL NOT NULL,
+    capture_ms REAL NOT NULL,
+    redactions INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(surface_id, stable_hash)
+);
+CREATE INDEX IF NOT EXISTS snapshots_last_seen ON snapshots(last_seen_at);
+CREATE VIRTUAL TABLE IF NOT EXISTS snapshots_fts USING fts5(
+    text, window_title, app_name, url, tokenize='unicode61 remove_diacritics 2');
+CREATE TABLE IF NOT EXISTS edits(
+    id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL UNIQUE,
+    surface_id INTEGER NOT NULL REFERENCES surfaces(id),
+    field_key TEXT NOT NULL,
+    field_role TEXT,
+    before_text TEXT NOT NULL,
+    after_text TEXT NOT NULL,
+    net_deleted TEXT NOT NULL,
+    net_inserted TEXT NOT NULL,
+    deleted_fragments TEXT NOT NULL,
+    edit_count INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS edits_updated ON edits(updated_at);
+CREATE VIRTUAL TABLE IF NOT EXISTS edits_fts USING fts5(
+    after_text, deleted, window_title, app_name, tokenize='unicode61 remove_diacritics 2');
+CREATE TABLE IF NOT EXISTS events(
+    id INTEGER PRIMARY KEY,
+    at REAL NOT NULL,
+    kind TEXT NOT NULL,
+    bundle_id TEXT,
+    app_name TEXT,
+    surface_id INTEGER REFERENCES surfaces(id),
+    snapshot_id INTEGER REFERENCES snapshots(id),
+    edit_id INTEGER REFERENCES edits(id),
+    dwell_s REAL,
+    detail TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS events_at ON events(at);
+CREATE TABLE IF NOT EXISTS digests(
+    period TEXT PRIMARY KEY,
+    bullets TEXT NOT NULL,
+    model TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    size INTEGER NOT NULL
+);
+"#;
+
+const SNAPSHOT_COLUMNS: &str = "n.id, s.app_name, s.bundle_id, s.window_title, s.url, n.text, n.first_seen_at, n.last_seen_at, \
+     n.duration_s, n.sighting_count, n.focused_role, n.focused_name, n.focused_path, n.trigger, \
+     (n.stored_at - n.trigger_at) * 1000.0";
+
+const EVENT_COLUMNS: &str = "e.id, e.at, e.kind, e.bundle_id, e.app_name, e.surface_id, s.window_title, s.url, \
+     e.snapshot_id, e.edit_id, e.dwell_s, e.detail";
+
+fn snapshot_row(r: &Row) -> rusqlite::Result<SnapshotRow> {
+    Ok(SnapshotRow {
+        id: r.get(0)?,
+        app_name: r.get(1)?,
+        bundle_id: r.get(2)?,
+        window_title: r.get(3)?,
+        url: r.get(4)?,
+        text: r.get(5)?,
+        first_seen: r.get(6)?,
+        last_seen: r.get(7)?,
+        duration: r.get(8)?,
+        sightings: r.get(9)?,
+        focused_role: r.get(10)?,
+        focused_name: r.get(11)?,
+        focused_path: r.get(12)?,
+        trigger: r.get(13)?,
+        latency_ms: r.get(14)?,
+    })
+}
+
+fn event_row(r: &Row) -> rusqlite::Result<EventRow> {
+    let detail: String = r.get(11)?;
+    Ok(EventRow {
+        id: r.get(0)?,
+        at: r.get(1)?,
+        kind: r.get(2)?,
+        bundle_id: r.get(3)?,
+        app_name: r.get(4)?,
+        surface_id: r.get(5)?,
+        window_title: r.get(6)?,
+        url: r.get(7)?,
+        snapshot_id: r.get(8)?,
+        edit_id: r.get(9)?,
+        dwell_s: r.get(10)?,
+        detail: serde_json::from_str(&detail).unwrap_or(serde_json::Value::Null),
+    })
+}
+
+impl Store {
+    /// Opens (creating if needed) the database for writing. Used by the daemon.
+    pub fn open(path: &Path) -> Result<Store> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(3))?;
+        conn.execute_batch(SCHEMA)?;
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [SCHEMA_VERSION.to_string()],
+        )?;
+        Ok(Store { conn, tracker: SightingTracker::new(10.0), last_surface: None })
+    }
+
+    /// Opens an existing database read-only. Used by the CLI while the daemon writes.
+    pub fn open_read_only(path: &Path) -> Result<Store> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(std::time::Duration::from_secs(3))?;
+        Ok(Store { conn, tracker: SightingTracker::new(10.0), last_surface: None })
+    }
+
+    pub fn set_continuity_gap(&mut self, seconds: f64) {
+        self.tracker = SightingTracker::new(seconds);
+    }
+
+    pub fn break_continuity(&mut self) {
+        self.tracker.break_continuity();
+        self.last_surface = None;
+    }
+
+    fn upsert_surface(tx: &Connection, s: &SurfaceInfo, now: f64, last: &mut Option<(i64, String, String, f64)>,
+                      gap: f64) -> Result<i64> {
+        let key = surface_key(&s.bundle_id, &s.window_title, s.url.as_deref());
+        let known: Option<i64> = tx.query_row("SELECT id FROM surfaces WHERE surface_key=?1", [&key], |r| r.get(0)).optional()?;
+        // A search box that mirrors into the URL rewrites it on every keystroke: keep one surface.
+        if known.is_none()
+            && let (Some(url), Some((id, bundle, last_url, at))) = (s.url.as_deref(), last.as_mut())
+            && *bundle == s.bundle_id
+            && now - *at <= gap
+            && crate::normalize::query_evolved(last_url, url)
+        {
+            tx.execute("UPDATE surfaces SET window_title=?1, url=?2, last_seen_at=max(last_seen_at, ?3) WHERE id=?4",
+                       params![s.window_title, url, now, *id])?;
+            *last_url = url.to_string();
+            *at = now;
+            return Ok(*id);
+        }
+        let id: i64 = tx.query_row(
+            "INSERT INTO surfaces(surface_key, bundle_id, app_name, window_title, url, is_browser, first_seen_at, last_seen_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?7)
+             ON CONFLICT(surface_key) DO UPDATE SET window_title=excluded.window_title, url=excluded.url,
+               app_name=excluded.app_name, last_seen_at=max(last_seen_at, excluded.last_seen_at)
+             RETURNING id",
+            params![key, s.bundle_id, s.app_name, s.window_title, s.url, s.is_browser, now],
+            |r| r.get(0),
+        )?;
+        *last = Some((id, s.bundle_id.clone(), s.url.clone().unwrap_or_default(), now));
+        Ok(id)
+    }
+
+    /// Stores a snapshot, or updates the existing one when the same content was already seen on this surface.
+    pub fn record_snapshot(&mut self, c: &SnapshotInput, now: f64) -> Result<RecordResult> {
+        let tx = self.conn.transaction()?;
+        let surface_id = Self::upsert_surface(&tx, &c.surface, now, &mut self.last_surface, self.tracker.max_gap)?;
+        let existing: Option<(i64, f64, f64, f64, i64, String)> = tx
+            .query_row(
+                "SELECT id, first_seen_at, last_seen_at, duration_s, sighting_count, text FROM snapshots
+                 WHERE surface_id=?1 AND stable_hash=?2",
+                params![surface_id, c.stable_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let key = format!("{surface_id}:{}", c.stable_hash);
+        let result = if let Some((id, first, last, dur, n, text)) = existing {
+            let prior = SightingStats { first_seen: first, last_seen: last, duration: dur, sightings: n };
+            let stats = self.tracker.observe(&key, Some(prior), now);
+            let text_changed = text != c.text;
+            if text_changed {
+                tx.execute(
+                    "UPDATE snapshots SET last_seen_at=?1, duration_s=?2, sighting_count=?3, text=?4, char_count=?5,
+                       focused_role=?6, focused_name=?7, focused_path=?8 WHERE id=?9",
+                    params![stats.last_seen, stats.duration, stats.sightings, c.text, c.text.chars().count() as i64,
+                            c.focused_role, c.focused_name, c.focused_path, id],
+                )?;
+                tx.execute("DELETE FROM snapshots_fts WHERE rowid=?1", [id])?;
+                Self::insert_snapshot_fts(&tx, id, c)?;
+            } else {
+                tx.execute(
+                    "UPDATE snapshots SET last_seen_at=?1, duration_s=?2, sighting_count=?3 WHERE id=?4",
+                    params![stats.last_seen, stats.duration, stats.sightings, id],
+                )?;
+            }
+            RecordResult { snapshot_id: id, surface_id, is_new: false, text_changed, stats }
+        } else if let Some((id, first, last, dur, n, old_hash)) = Self::evolving(&tx, surface_id, &c.text, now, self.tracker.max_gap)? {
+            // The page on screen kept changing (live transcript, chat, captions): update that row
+            // instead of storing a near-copy every poll. Viewing time continues across the change.
+            let prior = SightingStats { first_seen: first, last_seen: last, duration: dur, sightings: n };
+            let stats = self.tracker.observe(&format!("{surface_id}:{old_hash}"), Some(prior), now);
+            self.tracker.rekey(&key);
+            tx.execute(
+                "UPDATE snapshots SET stable_hash=?1, text=?2, char_count=?3, focused_role=?4, focused_name=?5,
+                   focused_path=?6, last_seen_at=?7, duration_s=?8, sighting_count=?9 WHERE id=?10",
+                params![c.stable_hash, c.text, c.text.chars().count() as i64, c.focused_role, c.focused_name,
+                        c.focused_path, stats.last_seen, stats.duration, stats.sightings, id],
+            )?;
+            tx.execute("DELETE FROM snapshots_fts WHERE rowid=?1", [id])?;
+            Self::insert_snapshot_fts(&tx, id, c)?;
+            RecordResult { snapshot_id: id, surface_id, is_new: false, text_changed: true, stats }
+        } else {
+            let stats = self.tracker.observe(&key, None, now);
+            tx.execute(
+                "INSERT INTO snapshots(surface_id, stable_hash, text, char_count, focused_role, focused_name, focused_path,
+                   first_seen_at, last_seen_at, duration_s, sighting_count, trigger, trigger_at, stored_at, capture_ms, redactions)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                params![surface_id, c.stable_hash, c.text, c.text.chars().count() as i64, c.focused_role, c.focused_name,
+                        c.focused_path, stats.first_seen, stats.last_seen, stats.duration, stats.sightings, c.trigger,
+                        c.trigger_at, crate::now(), c.capture_ms, c.redactions],
+            )?;
+            let id = tx.last_insert_rowid();
+            Self::insert_snapshot_fts(&tx, id, c)?;
+            RecordResult { snapshot_id: id, surface_id, is_new: true, text_changed: true, stats }
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// The surface's latest snapshot if it was on screen within `max_gap` seconds and the new text
+    /// still holds most of its lines (at least 60%), i.e. the same page that kept changing.
+    #[allow(clippy::type_complexity)]
+    fn evolving(tx: &Connection, surface_id: i64, new_text: &str, now: f64, max_gap: f64)
+        -> Result<Option<(i64, f64, f64, f64, i64, String)>> {
+        let latest: Option<(i64, f64, f64, f64, i64, String, String)> = tx
+            .query_row(
+                "SELECT id, first_seen_at, last_seen_at, duration_s, sighting_count, text, stable_hash FROM snapshots
+                 WHERE surface_id=?1 ORDER BY last_seen_at DESC LIMIT 1",
+                [surface_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()?;
+        let Some((id, first, last, dur, n, old_text, old_hash)) = latest else { return Ok(None) };
+        if now < last || now - last > max_gap {
+            return Ok(None);
+        }
+        let lines = |t: &str| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect::<std::collections::HashSet<_>>();
+        let (old, new) = (lines(&old_text), lines(new_text));
+        let kept = old.iter().filter(|l| new.contains(*l)).count();
+        let same_page = old.len() >= 2 && kept * 10 >= old.len() * 6;
+        Ok(same_page.then_some((id, first, last, dur, n, old_hash)))
+    }
+
+    fn insert_snapshot_fts(tx: &Connection, id: i64, c: &SnapshotInput) -> Result<()> {
+        tx.execute(
+            "INSERT INTO snapshots_fts(rowid, text, window_title, app_name, url) VALUES(?1,?2,?3,?4,?5)",
+            params![id, c.text, c.surface.window_title, c.surface.app_name, c.surface.url.clone().unwrap_or_default()],
+        )?;
+        Ok(())
+    }
+
+    /// Inserts or updates one typing session (keyed by its id). Returns the edit row id.
+    pub fn record_edit(&mut self, e: &EditSession, surface: &SurfaceInfo, field_role: Option<&str>) -> Result<i64> {
+        let tx = self.conn.transaction()?;
+        let surface_id = Self::upsert_surface(&tx, surface, e.updated_at, &mut self.last_surface, self.tracker.max_gap)?;
+        let net = e.net_hunk();
+        let fragments = serde_json::to_string(&e.deleted_fragments).unwrap_or_else(|_| "[]".into());
+        let id: i64 = tx.query_row(
+            "INSERT INTO edits(session_id, surface_id, field_key, field_role, before_text, after_text, net_deleted,
+               net_inserted, deleted_fragments, edit_count, outcome, started_at, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(session_id) DO UPDATE SET after_text=excluded.after_text, net_deleted=excluded.net_deleted,
+               net_inserted=excluded.net_inserted, deleted_fragments=excluded.deleted_fragments,
+               edit_count=excluded.edit_count, outcome=excluded.outcome, updated_at=excluded.updated_at
+             RETURNING id",
+            params![e.id, surface_id, e.field_key, field_role, e.before, e.after,
+                    net.as_ref().map(|h| h.deleted.clone()).unwrap_or_default(),
+                    net.as_ref().map(|h| h.inserted.clone()).unwrap_or_default(),
+                    fragments, e.edit_count, e.outcome.as_str(), e.started_at, e.updated_at],
+            |r| r.get(0),
+        )?;
+        tx.execute("DELETE FROM edits_fts WHERE rowid=?1", [id])?;
+        tx.execute(
+            "INSERT INTO edits_fts(rowid, after_text, deleted, window_title, app_name) VALUES(?1,?2,?3,?4,?5)",
+            params![id, e.after, e.deleted_fragments.join("\n"), surface.window_title, surface.app_name],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn log_event(&mut self, e: &NewEvent) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO events(at, kind, bundle_id, app_name, surface_id, snapshot_id, edit_id, detail)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![e.at, e.kind, e.bundle_id, e.app_name, e.surface_id, e.snapshot_id, e.edit_id, e.detail.to_string()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Records how long a surface stayed in front, on its `surface_enter` event and the surface total.
+    pub fn close_dwell(&mut self, event_id: i64, surface_id: i64, dwell: f64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE events SET dwell_s=?1 WHERE id=?2", params![dwell, event_id])?;
+        tx.execute("UPDATE surfaces SET total_dwell_s=total_dwell_s+?1 WHERE id=?2", params![dwell, surface_id])?;
+        tx.commit()
+    }
+
+    /// Saves (or replaces) the digest of one period, for example "2026-12-07T09".
+    pub fn put_digest(&self, period: &str, bullets: &[String], model: &str, created_at: f64, size: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO digests(period, bullets, model, created_at, size) VALUES(?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(period) DO UPDATE SET bullets=excluded.bullets, model=excluded.model, \
+             created_at=excluded.created_at, size=excluded.size",
+            params![period, serde_json::to_string(bullets).unwrap_or_default(), model, created_at, size],
+        )?;
+        Ok(())
+    }
+
+    /// Digests whose period starts with `prefix` (a date gives that day's hours). Empty when the
+    /// table does not exist yet (a database the daemon has not upgraded).
+    pub fn digests(&self, prefix: &str) -> Result<std::collections::HashMap<String, Digest>> {
+        let mut out = std::collections::HashMap::new();
+        let Ok(mut st) = self.conn.prepare(
+            "SELECT period, bullets, model, created_at, size FROM digests WHERE substr(period, 1, length(?1)) = ?1",
+        ) else {
+            return Ok(out);
+        };
+        let rows = st.query_map(params![prefix], |r| {
+            let b: String = r.get(1)?;
+            Ok((r.get::<_, String>(0)?, Digest {
+                bullets: serde_json::from_str(&b).unwrap_or_default(),
+                model: r.get(2)?,
+                cached: crate::digest::Cached { created_at: r.get(3)?, size: r.get(4)? },
+            }))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    // ---- reads ----
+
+    /// Snapshots last seen at or after `since`, newest first.
+    pub fn recent(&self, since: f64, limit: i64) -> Result<Vec<SnapshotRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {SNAPSHOT_COLUMNS} FROM snapshots n JOIN surfaces s ON s.id=n.surface_id
+             WHERE n.last_seen_at >= ?1 ORDER BY n.last_seen_at DESC LIMIT ?2"
+        ))?;
+        st.query_map(params![since, limit], snapshot_row)?.collect()
+    }
+
+    /// Snapshots that first appeared in [from, to), oldest first (a day or an hour of the timeline).
+    pub fn between(&self, from: f64, to: f64, limit: i64) -> Result<Vec<SnapshotRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {SNAPSHOT_COLUMNS} FROM snapshots n JOIN surfaces s ON s.id=n.surface_id
+             WHERE n.first_seen_at >= ?1 AND n.first_seen_at < ?2 ORDER BY n.first_seen_at ASC LIMIT ?3"
+        ))?;
+        st.query_map(params![from, to, limit], snapshot_row)?.collect()
+    }
+
+    /// Local dates that have snapshots, newest first, with how many snapshots each.
+    pub fn days(&self) -> Result<Vec<(String, i64)>> {
+        let mut st = self.conn.prepare(
+            "SELECT date(first_seen_at, 'unixepoch', 'localtime') AS d, count(*) FROM snapshots GROUP BY d ORDER BY d DESC",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    /// One app's snapshots on screen during [from, to], oldest first: the contiguous record of a session.
+    /// The app name matches case-insensitively, as tools report it ("slack", "Google Chrome").
+    pub fn session(&self, app_name: &str, from: f64, to: f64, limit: i64) -> Result<Vec<SnapshotRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {SNAPSHOT_COLUMNS} FROM snapshots n JOIN surfaces s ON s.id=n.surface_id
+             WHERE lower(s.app_name)=lower(?1) AND n.last_seen_at >= ?2 AND n.first_seen_at <= ?3
+             ORDER BY n.first_seen_at ASC LIMIT ?4"
+        ))?;
+        st.query_map(params![app_name, from, to, limit], snapshot_row)?.collect()
+    }
+
+    /// The app's chrome lines, learned from the latest text of up to 20 of its distinct windows.
+    pub fn boilerplate_for(&self, app_name: &str) -> Result<crate::boilerplate::Boilerplate> {
+        let mut st = self.conn.prepare(
+            "SELECT n.text FROM snapshots n JOIN surfaces s ON s.id=n.surface_id
+             WHERE s.app_name=?1 AND n.id IN (SELECT max(id) FROM snapshots GROUP BY surface_id)
+             ORDER BY n.last_seen_at DESC LIMIT 20",
+        )?;
+        let texts: Vec<String> = st.query_map([app_name], |r| r.get(0))?.collect::<Result<_>>()?;
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        Ok(crate::boilerplate::Boilerplate::learn(&refs))
+    }
+
+    pub fn snapshot(&self, id: i64) -> Result<Option<SnapshotRow>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {SNAPSHOT_COLUMNS} FROM snapshots n JOIN surfaces s ON s.id=n.surface_id WHERE n.id=?1"),
+                [id],
+                snapshot_row,
+            )
+            .optional()
+    }
+
+    pub fn recent_edits(&self, since: f64, limit: i64) -> Result<Vec<EditRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT e.id, s.app_name, s.window_title, s.url, e.field_role, e.before_text, e.after_text,
+               e.deleted_fragments, e.edit_count, e.outcome, e.started_at, e.updated_at
+             FROM edits e JOIN surfaces s ON s.id=e.surface_id
+             WHERE e.updated_at >= ?1 ORDER BY e.updated_at DESC LIMIT ?2",
+        )?;
+        st.query_map(params![since, limit], |r| {
+            let frags: String = r.get(7)?;
+            Ok(EditRow {
+                id: r.get(0)?,
+                app_name: r.get(1)?,
+                window_title: r.get(2)?,
+                url: r.get(3)?,
+                field_role: r.get(4)?,
+                before: r.get(5)?,
+                after: r.get(6)?,
+                deleted_fragments: serde_json::from_str(&frags).unwrap_or_default(),
+                edit_count: r.get(8)?,
+                outcome: r.get(9)?,
+                started_at: r.get(10)?,
+                updated_at: r.get(11)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Events with `since <= at <= until`, in the order they happened.
+    pub fn events(&self, since: f64, until: f64, limit: i64) -> Result<Vec<EventRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT * FROM (SELECT {EVENT_COLUMNS} FROM events e LEFT JOIN surfaces s ON s.id=e.surface_id
+               WHERE e.at >= ?1 AND e.at <= ?2 ORDER BY e.at DESC, e.id DESC LIMIT ?3)
+             ORDER BY 2, 1"
+        ))?;
+        st.query_map(params![since, until, limit], event_row)?.collect()
+    }
+
+    /// Events in the `seconds` before event `id` (excluding it), in order.
+    pub fn events_before(&self, id: i64, seconds: f64) -> Result<Vec<EventRow>> {
+        let Some(at) = self.conn.query_row("SELECT at FROM events WHERE id=?1", [id], |r| r.get::<_, f64>(0)).optional()? else {
+            return Ok(vec![]);
+        };
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {EVENT_COLUMNS} FROM events e LEFT JOIN surfaces s ON s.id=e.surface_id
+             WHERE e.at >= ?1 AND (e.at < ?2 OR (e.at = ?2 AND e.id < ?3)) ORDER BY e.at, e.id"
+        ))?;
+        st.query_map(params![at - seconds, at, id], event_row)?.collect()
+    }
+
+    /// Time in front per surface, from closed `surface_enter` events since `since`, longest first.
+    pub fn dwell_by_surface(&self, since: f64) -> Result<Vec<DwellRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT s.app_name, s.window_title, s.url, sum(e.dwell_s) AS secs
+             FROM events e JOIN surfaces s ON s.id=e.surface_id
+             WHERE e.kind='surface_enter' AND e.dwell_s IS NOT NULL AND e.at >= ?1
+             GROUP BY e.surface_id ORDER BY secs DESC",
+        )?;
+        st.query_map([since], |r| Ok(DwellRow { app_name: r.get(0)?, window_title: r.get(1)?, url: r.get(2)?, seconds: r.get(3)? }))?
+            .collect()
+    }
+
+    /// Full-text search over window text and typing, best matches first.
+/// Hits for any of `terms` (snapshots and typing) last seen since `since`, best first, with
+    /// longer snippets than `search`: the context the fill looks up for the people and topics in front.
+    pub fn search_any(&self, terms: &[String], since: f64, limit: i64) -> Result<Vec<SearchHit>> {
+        let q: Vec<String> = terms
+            .iter()
+            .map(|t| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>())
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{t}\""))
+            .collect();
+        if q.is_empty() {
+            return Ok(vec![]);
+        }
+        let q = q.join(" OR ");
+        let hit = |kind: HitKind| {
+            move |r: &Row| -> rusqlite::Result<SearchHit> {
+                Ok(SearchHit { kind, id: r.get(0)?, app_name: r.get(1)?, window_title: r.get(2)?, url: r.get(3)?, last_seen: r.get(4)?, snippet: r.get(5)?, rank: r.get(6)? })
+            }
+        };
+        let mut st = self.conn.prepare(
+            "SELECT n.id, s.app_name, s.window_title, s.url, n.last_seen_at,
+               snippet(snapshots_fts, 0, '[', ']', '…', 40), bm25(snapshots_fts, 1.0, 2.0, 1.0, 1.0) AS rank
+             FROM snapshots_fts JOIN snapshots n ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
+             WHERE snapshots_fts MATCH ?1 AND n.last_seen_at >= ?2 ORDER BY rank LIMIT ?3",
+        )?;
+        let mut hits: Vec<SearchHit> = st.query_map(params![q, since, limit], hit(HitKind::Snapshot))?.collect::<Result<_>>()?;
+        let mut st = self.conn.prepare(
+            "SELECT e.id, s.app_name, s.window_title, s.url, e.updated_at,
+               snippet(edits_fts, 0, '[', ']', '…', 40), bm25(edits_fts) AS rank
+             FROM edits_fts JOIN edits e ON e.id=edits_fts.rowid JOIN surfaces s ON s.id=e.surface_id
+             WHERE edits_fts MATCH ?1 AND e.updated_at >= ?2 ORDER BY rank LIMIT ?3",
+        )?;
+        hits.extend(st.query_map(params![q, since, limit], hit(HitKind::Edit))?.collect::<Result<Vec<_>>>()?);
+        hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+        hits.truncate(limit.max(0) as usize);
+        Ok(hits)
+    }
+
+    pub fn search(&self, query: &str, limit: i64) -> Result<Vec<SearchHit>> {
+        let Some(q) = fts_query(query) else { return Ok(vec![]) };
+        let hit = |kind: HitKind| {
+            move |r: &Row| -> rusqlite::Result<SearchHit> {
+                Ok(SearchHit {
+                    kind,
+                    id: r.get(0)?,
+                    app_name: r.get(1)?,
+                    window_title: r.get(2)?,
+                    url: r.get(3)?,
+                    last_seen: r.get(4)?,
+                    snippet: r.get(5)?,
+                    rank: r.get(6)?,
+                })
+            }
+        };
+        let mut st = self.conn.prepare(
+            "SELECT n.id, s.app_name, s.window_title, s.url, n.last_seen_at,
+               snippet(snapshots_fts, -1, '[', ']', '…', 14), bm25(snapshots_fts, 1.0, 2.0, 1.0, 1.0) AS rank
+             FROM snapshots_fts JOIN snapshots n ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
+             WHERE snapshots_fts MATCH ?1 ORDER BY rank LIMIT ?2",
+        )?;
+        let mut hits: Vec<SearchHit> = st.query_map(params![q, limit], hit(HitKind::Snapshot))?.collect::<Result<_>>()?;
+        let mut st = self.conn.prepare(
+            "SELECT e.id, s.app_name, s.window_title, s.url, e.updated_at,
+               snippet(edits_fts, -1, '[', ']', '…', 14), bm25(edits_fts) AS rank
+             FROM edits_fts JOIN edits e ON e.id=edits_fts.rowid JOIN surfaces s ON s.id=e.surface_id
+             WHERE edits_fts MATCH ?1 ORDER BY rank LIMIT ?2",
+        )?;
+        hits.extend(st.query_map(params![q, limit], hit(HitKind::Edit))?.collect::<Result<Vec<_>>>()?);
+        // bm25 is lower-is-better; the two indexes score on the same scale, close enough to interleave.
+        hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+        hits.truncate(limit.max(0) as usize);
+        Ok(hits)
+    }
+
+    pub fn status(&self) -> Result<StoreStatus> {
+        let (snapshot_count, last_snapshot_at): (i64, Option<f64>) =
+            self.conn.query_row("SELECT count(*), max(last_seen_at) FROM snapshots", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (edit_count, last_edit_at): (i64, Option<f64>) =
+            self.conn.query_row("SELECT count(*), max(updated_at) FROM edits", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let event_count = self.conn.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?;
+        let surface_count = self.conn.query_row("SELECT count(*) FROM surfaces", [], |r| r.get(0))?;
+        let mut st = self.conn.prepare("SELECT key, value FROM meta")?;
+        let meta = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<BTreeMap<String, String>>>()?;
+        Ok(StoreStatus { snapshot_count, edit_count, event_count, surface_count, last_snapshot_at, last_edit_at, meta })
+    }
+
+    /// (trigger, event-to-committed ms, tree-walk ms) for new snapshots since `since`.
+    pub fn latencies(&self, since: f64, triggers: &[&str]) -> Result<Vec<(String, f64, f64)>> {
+        let mut st = self.conn.prepare(
+            "SELECT trigger, (stored_at - trigger_at) * 1000.0, capture_ms FROM snapshots
+             WHERE first_seen_at >= ?1 ORDER BY id",
+        )?;
+        let rows = st.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter(|(t, _, _)| triggers.contains(&t.as_str())).collect())
+    }
+}

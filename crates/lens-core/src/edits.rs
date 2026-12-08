@@ -1,0 +1,196 @@
+//! Typing as edit sessions: before, after, and text typed then deleted.
+
+use std::collections::HashMap;
+
+/// One contiguous change between two versions of a field. `location` counts chars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hunk {
+    pub location: usize,
+    pub deleted: String,
+    pub inserted: String,
+}
+
+/// Common prefix / common suffix diff. Exact for single edits (typing, backspace, paste,
+/// selection replace), which is what successive value notifications look like.
+pub fn hunk(old: &str, new: &str) -> Option<Hunk> {
+    if old == new {
+        return None;
+    }
+    let a: Vec<char> = old.chars().collect();
+    let b: Vec<char> = new.chars().collect();
+    let mut p = 0;
+    while p < a.len() && p < b.len() && a[p] == b[p] {
+        p += 1;
+    }
+    let mut s = 0;
+    while s < a.len() - p && s < b.len() - p && a[a.len() - 1 - s] == b[b.len() - 1 - s] {
+        s += 1;
+    }
+    Some(Hunk {
+        location: p,
+        deleted: a[p..a.len() - s].iter().collect(),
+        inserted: b[p..b.len() - s].iter().collect(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Open,
+    /// The field was emptied in one step, usually because the message was sent.
+    Cleared,
+    Blurred,
+    Idle,
+}
+
+impl Outcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Outcome::Open => "open",
+            Outcome::Cleared => "cleared",
+            Outcome::Blurred => "blurred",
+            Outcome::Idle => "idle",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditSession {
+    pub id: String,
+    pub field_key: String,
+    pub before: String,
+    pub after: String,
+    pub deleted_fragments: Vec<String>,
+    pub edit_count: i64,
+    pub started_at: f64,
+    pub updated_at: f64,
+    pub outcome: Outcome,
+}
+
+impl EditSession {
+    pub fn net_hunk(&self) -> Option<Hunk> {
+        hunk(&self.before, &self.after)
+    }
+}
+
+pub struct EditTracker {
+    pub idle_gap: f64,
+    baselines: HashMap<String, String>,
+    open: HashMap<String, EditSession>,
+    closed: Vec<EditSession>,
+    /// Where the last pure deletion happened, to merge backspace runs into one fragment.
+    last_deletion: HashMap<String, usize>,
+}
+
+impl EditTracker {
+    pub fn new(idle_gap: f64) -> Self {
+        EditTracker { idle_gap, baselines: HashMap::new(), open: HashMap::new(), closed: vec![], last_deletion: HashMap::new() }
+    }
+
+    /// The user focused a field; `value` is its content at that moment.
+    pub fn focus(&mut self, field_key: &str, value: &str, now: f64) {
+        self.close_others(field_key, Outcome::Blurred);
+        if self.open.get(field_key).is_some_and(|s| now - s.updated_at > self.idle_gap) {
+            self.close(field_key, Outcome::Idle);
+        }
+        self.baselines.insert(field_key.to_string(), value.to_string());
+    }
+
+    /// The field's value changed. Returns the updated session, or None when there is nothing
+    /// to record (first time the field is seen, or no actual change).
+    pub fn change(&mut self, field_key: &str, value: &str, now: f64) -> Option<EditSession> {
+        let Some(prev) = self.baselines.get(field_key).cloned() else {
+            self.baselines.insert(field_key.to_string(), value.to_string());
+            return None;
+        };
+        let h = hunk(&prev, value)?;
+        self.close_others(field_key, Outcome::Blurred);
+        if self.open.get(field_key).is_some_and(|s| now - s.updated_at > self.idle_gap) {
+            self.close(field_key, Outcome::Idle);
+        }
+        let mut s = self.open.remove(field_key).unwrap_or_else(|| EditSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            field_key: field_key.to_string(),
+            before: prev.clone(),
+            after: prev.clone(),
+            deleted_fragments: vec![],
+            edit_count: 0,
+            started_at: now,
+            updated_at: now,
+            outcome: Outcome::Open,
+        });
+        self.baselines.insert(field_key.to_string(), value.to_string());
+        s.updated_at = now;
+        s.edit_count += 1;
+
+        // Emptied in one step: keep the text that was there and close the session.
+        if value.is_empty() && prev.chars().count() >= 2 && h.location == 0 && h.deleted == prev {
+            s.outcome = Outcome::Cleared;
+            self.last_deletion.remove(field_key);
+            self.closed.push(s.clone());
+            return Some(s);
+        }
+
+        if !h.deleted.is_empty() {
+            let last = self.last_deletion.get(field_key).copied();
+            match (h.inserted.is_empty(), last, s.deleted_fragments.last_mut()) {
+                // Backspace run: the new deletion sits just before the previous one.
+                (true, Some(l), Some(frag)) if h.location + h.deleted.chars().count() == l => {
+                    *frag = format!("{}{}", h.deleted, frag);
+                }
+                // Forward-delete run.
+                (true, Some(l), Some(frag)) if h.location == l => frag.push_str(&h.deleted),
+                _ => s.deleted_fragments.push(h.deleted.clone()),
+            }
+            if h.inserted.is_empty() {
+                self.last_deletion.insert(field_key.to_string(), h.location);
+            } else {
+                self.last_deletion.remove(field_key);
+            }
+        } else {
+            self.last_deletion.remove(field_key);
+        }
+        s.after = value.to_string();
+        self.open.insert(field_key.to_string(), s.clone());
+        Some(s)
+    }
+
+    pub fn current(&self, field_key: &str) -> Option<&EditSession> {
+        self.open.get(field_key)
+    }
+
+    /// Closes sessions quiet for longer than `idle_gap`.
+    pub fn expire_idle(&mut self, now: f64) {
+        let keys: Vec<String> = self.open.iter().filter(|(_, s)| now - s.updated_at > self.idle_gap).map(|(k, _)| k.clone()).collect();
+        for k in keys {
+            self.close(&k, Outcome::Idle);
+        }
+    }
+
+    /// Closes every open session (shutdown).
+    pub fn close_all(&mut self, outcome: Outcome) {
+        let keys: Vec<String> = self.open.keys().cloned().collect();
+        for k in keys {
+            self.close(&k, outcome);
+        }
+    }
+
+    /// Sessions closed since the last call, so their final outcome can be stored.
+    pub fn drain_closed(&mut self) -> Vec<EditSession> {
+        std::mem::take(&mut self.closed)
+    }
+
+    fn close_others(&mut self, key: &str, outcome: Outcome) {
+        let keys: Vec<String> = self.open.keys().filter(|k| k.as_str() != key).cloned().collect();
+        for k in keys {
+            self.close(&k, outcome);
+        }
+    }
+
+    fn close(&mut self, key: &str, outcome: Outcome) {
+        if let Some(mut s) = self.open.remove(key) {
+            s.outcome = outcome;
+            self.last_deletion.remove(key);
+            self.closed.push(s);
+        }
+    }
+}

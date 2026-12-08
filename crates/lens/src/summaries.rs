@@ -1,0 +1,254 @@
+//! Hour and day summaries ("digests"), shared by the Lens window, the MCP `day_summary` tool and
+//! the background writer.
+//!
+//! An hour is summarized from its activities' cleaned text (already redacted at capture) and
+//! what was typed; a day from its hours' bullets. Both are cached in the `digests` table and only
+//! rewritten when what they cover has changed. The model is `dashboard.summaryModel`, else the
+//! fill's model, with the fill's key. Each call logs one metadata line (period, time, tokens).
+
+use crate::mcp::{clean_text, store, when};
+use chrono::{Duration as Days, Local, NaiveDate, TimeZone, Timelike};
+use lens_core::config::{AppConfig, Paths};
+use lens_core::digest::{self, Activity};
+use lens_core::fill::FillSettings;
+use lens_core::store::SnapshotRow;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+
+/// One model call at a time, whoever asks (window, MCP, background).
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn local_midnight(d: NaiveDate) -> f64 {
+    Local.from_local_datetime(&d.and_hms_opt(0, 0, 0).expect("midnight")).earliest().map(|t| t.timestamp() as f64).unwrap_or(0.0)
+}
+
+pub fn parse_date(date: Option<&str>) -> NaiveDate {
+    date.and_then(|x| NaiveDate::parse_from_str(x, "%Y-%m-%d").ok()).unwrap_or_else(|| Local::now().date_naive())
+}
+
+pub fn hour_bounds(d: NaiveDate, h: u32) -> (f64, f64) {
+    let start = local_midnight(d);
+    (start + f64::from(h) * 3600.0, start + f64::from(h + 1) * 3600.0)
+}
+
+pub fn period(d: NaiveDate, h: u32) -> String {
+    format!("{}T{h:02}", d.format("%Y-%m-%d"))
+}
+
+pub fn day_key(d: NaiveDate) -> String {
+    d.format("%Y-%m-%d").to_string()
+}
+
+/// The settings summaries are written with, or why they are off.
+pub fn ready() -> Result<FillSettings, String> {
+    let cfg = AppConfig::load_or_create(&Paths::config()).map_err(|e| e.to_string())?;
+    if !cfg.dashboard.summaries {
+        return Err("summaries are off (dashboard.summaries in config.json)".into());
+    }
+    crate::openai::api_key(&cfg.fill)?;
+    let mut s = cfg.fill;
+    if let Some(m) = cfg.dashboard.summary_model.filter(|m| !m.trim().is_empty()) {
+        s.model = m;
+    }
+    Ok(s)
+}
+
+/// One metadata line in the daemon log (never captured text).
+pub fn log_line(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(Paths::log()) {
+        let _ = writeln!(f, "{} {msg}", Local::now().format("%Y-%m-%d %H:%M:%S%.3f"));
+    }
+}
+
+/// A day's snapshots by the hour they were first seen in.
+pub fn rows_by_hour(rows: &[SnapshotRow]) -> BTreeMap<u32, Vec<SnapshotRow>> {
+    let mut by_hour: BTreeMap<u32, Vec<SnapshotRow>> = BTreeMap::new();
+    for x in rows {
+        let h = Local.timestamp_opt(x.first_seen as i64, 0).single().map(|t| t.hour()).unwrap_or(0);
+        by_hour.entry(h).or_default().push(x.clone());
+    }
+    by_hour
+}
+
+pub fn activities(rows: &[SnapshotRow]) -> Vec<Activity> {
+    let newest_first: Vec<_> = rows.iter().rev().cloned().collect();
+    digest::activities(&lens_core::visits::visits(&newest_first))
+}
+
+fn call(messages: &[Value], s: &FillSettings) -> Result<(Vec<String>, String, String), String> {
+    let (body, ms) = crate::openai::post(messages, s)?;
+    let bullets = digest::bullets(body["choices"][0]["message"]["content"].as_str().unwrap_or(""));
+    if bullets.is_empty() {
+        return Err("the model returned no summary".into());
+    }
+    let model = body["model"].as_str().unwrap_or(&s.model).to_string();
+    let usage = format!(
+        "{}ms {} tokens in {} out",
+        ms,
+        body["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+        body["usage"]["completion_tokens"].as_u64().unwrap_or(0)
+    );
+    Ok((bullets, model, usage))
+}
+
+fn digest_json(key: &str, bullets: &[String], model: &str, at: f64, cached: bool) -> Value {
+    json!({ "period": key, "bullets": bullets, "model": model, "at": when(at), "cached": cached })
+}
+
+/// The summary of one hour: the cached one while it is still current, else a new one.
+pub fn hour(d: NaiveDate, h: u32) -> Result<Value, String> {
+    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fill = ready()?;
+    let (hs, he) = hour_bounds(d, h);
+    let key = period(d, h);
+    let s = store()?;
+    let rows = s.between(hs, he, 5000).map_err(|e| e.to_string())?;
+    let size = digest::size(&rows);
+    let now = lens_core::now();
+    let cached = s.digests(&key).unwrap_or_default().remove(&key);
+    if let Some(c) = cached.filter(|c| !digest::needs_digest(Some(&c.cached), size, he, now)) {
+        return Ok(digest_json(&key, &c.bullets, &c.model, c.cached.created_at, true));
+    }
+    if rows.is_empty() {
+        return Err("nothing captured in this hour".into());
+    }
+    let acts = activities(&rows);
+    let top = &acts[..acts.len().min(14)];
+    let mut chrome = HashMap::new();
+    let texts: Vec<String> = top.iter().map(|a| clean_text(&s, &mut chrome, &a.app, &a.text)).collect();
+    let typed: Vec<String> = s
+        .recent_edits(hs, 500)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|e| e.updated_at < he && !e.after.trim().is_empty())
+        .rev()
+        .map(|e| format!("{} ({}): {}", e.app_name, e.outcome, e.after.trim()))
+        .collect();
+    let label = format!("{:02}:00 to {:02}:00 on {}", h, (h + 1) % 24, d.format("%A %-d %B"));
+    let input = digest::input(&label, top, &texts, &typed, 12_000);
+    let (bullets, model, usage) = call(&digest::messages(&input), &fill)?;
+    lens_core::store::Store::open(&Paths::database())
+        .and_then(|w| w.put_digest(&key, &bullets, &model, now, size))
+        .map_err(|e| e.to_string())?;
+    log_line(&format!("digest {key} ok {usage}, {} chars", input.chars().count()));
+    Ok(digest_json(&key, &bullets, &model, now, false))
+}
+
+/// The summary of a whole day, made from its hour summaries. With `write` false it only returns
+/// what is cached (possibly none, possibly older than the newest hours).
+pub fn day(d: NaiveDate, write: bool) -> Result<Option<Value>, String> {
+    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let s = store()?;
+    let key = day_key(d);
+    let mut all = s.digests(&key).unwrap_or_default();
+    let cached = all.remove(&key);
+    let mut hours: Vec<(String, lens_core::store::Digest)> = all.into_iter().filter(|(k, _)| k.len() == key.len() + 3).collect();
+    hours.sort_by(|a, b| a.0.cmp(&b.0));
+    if hours.is_empty() {
+        return Ok(None);
+    }
+    // Changes whenever an hour summary is added or rewritten.
+    let size = hours.iter().map(|(_, h)| h.cached.size + 1).sum::<i64>();
+    let now = lens_core::now();
+    let day_end = local_midnight(d + Days::days(1));
+    if let Some(c) = cached.as_ref().filter(|c| !write || !digest::needs_digest(Some(&c.cached), size, day_end, now)) {
+        return Ok(Some(digest_json(&key, &c.bullets, &c.model, c.cached.created_at, true)));
+    }
+    if !write {
+        return Ok(None);
+    }
+    let fill = ready()?;
+    let labelled: Vec<(String, Vec<String>)> =
+        hours.iter().map(|(k, h)| (format!("{}:00", &k[k.len() - 2..]), h.bullets.clone())).collect();
+    let input = digest::day_input(&d.format("%A %-d %B %Y").to_string(), &labelled);
+    let (bullets, model, usage) = call(&digest::day_messages(&input), &fill)?;
+    lens_core::store::Store::open(&Paths::database())
+        .and_then(|w| w.put_digest(&key, &bullets, &model, now, size))
+        .map_err(|e| e.to_string())?;
+    log_line(&format!("digest {key} ok {usage}"));
+    Ok(Some(digest_json(&key, &bullets, &model, now, false)))
+}
+
+/// A day for assistants: the day's bullets (written if missing or behind), each hour's bullets
+/// with its top windows and snapshot ids to open, and plain top windows for hours not summarized yet.
+pub fn day_view(d: NaiveDate) -> Result<Value, String> {
+    let s = store()?;
+    let (start, end) = (local_midnight(d), local_midnight(d + Days::days(1)));
+    let rows = s.between(start, end, 20_000).map_err(|e| e.to_string())?;
+    let digests = s.digests(&day_key(d)).unwrap_or_default();
+    let can_write = ready().is_ok();
+    let day_summary = if can_write { day(d, true).unwrap_or_else(|_| day(d, false).ok().flatten()) } else { day(d, false)? };
+    let hours: Vec<Value> = rows_by_hour(&rows)
+        .into_iter()
+        .map(|(h, rows)| {
+            let acts = activities(&rows);
+            let c = digests.get(&period(d, h));
+            json!({
+                "hour": format!("{:02}:00-{:02}:00", h, (h + 1) % 24),
+                "summary": c.map(|c| c.bullets.clone()),
+                "top_windows": acts.iter().take(5).map(|a| json!({
+                    "app": a.app, "title": if a.topic.is_empty() { a.app.clone() } else { a.topic.clone() },
+                    "site": a.domain, "minutes": (a.seconds / 60.0 * 10.0).round() / 10.0, "snapshot_id": a.latest_id,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "date": day_key(d),
+        "day_summary": day_summary.map(|v| v["bullets"].clone()),
+        "hours": hours,
+        "note": "Summaries are model-written overviews of captured screen text, not evidence. Open get_snapshot on a snapshot_id before quoting wording, numbers or names.",
+    }))
+}
+
+/// Writes summaries for finished hours of today and yesterday, then their day summaries, every
+/// few minutes while `dashboard.backgroundSummaries` is on. A failing hour is tried at most three times.
+pub fn run_background(stop: &'static std::sync::atomic::AtomicBool) {
+    let mut failures: HashMap<String, u32> = HashMap::new();
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let on = AppConfig::load_or_create(&Paths::config()).map(|c| c.dashboard.summaries && c.dashboard.background_summaries).unwrap_or(false);
+        if on && ready().is_ok() {
+            let today = Local::now().date_naive();
+            for d in [today - Days::days(1), today] {
+                if let Err(e) = background_day(d, &mut failures) {
+                    log_line(&format!("digest background {}: {e}", day_key(d)));
+                }
+            }
+        }
+        for _ in 0..300 {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+}
+
+fn background_day(d: NaiveDate, failures: &mut HashMap<String, u32>) -> Result<(), String> {
+    let s = store()?;
+    let (start, end) = (local_midnight(d), local_midnight(d + Days::days(1)));
+    let rows = s.between(start, end, 20_000).map_err(|e| e.to_string())?;
+    let digests = s.digests(&day_key(d)).unwrap_or_default();
+    let now = lens_core::now();
+    let mut wrote = false;
+    for (h, rows) in rows_by_hour(&rows) {
+        let key = period(d, h);
+        let (_, he) = hour_bounds(d, h);
+        if failures.get(&key).copied().unwrap_or(0) >= 3 || !digest::background_due(digests.get(&key).map(|c| &c.cached), digest::size(&rows), he, now) {
+            continue;
+        }
+        match hour(d, h) {
+            Ok(v) => wrote |= v["cached"] == false,
+            Err(e) => {
+                *failures.entry(key.clone()).or_default() += 1;
+                log_line(&format!("digest {key} error: {e}"));
+            }
+        }
+    }
+    let day_missing = !s.digests(&day_key(d)).unwrap_or_default().contains_key(&day_key(d));
+    if wrote || day_missing {
+        day(d, true)?;
+    }
+    Ok(())
+}

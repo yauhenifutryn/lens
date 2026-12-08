@@ -1,0 +1,9 @@
+/target/
+/build/
+*.db
+*.db-wal
+*.db-shm
+/pitch/
+PLAN.md
+BRIEF.md
+.DS_Store

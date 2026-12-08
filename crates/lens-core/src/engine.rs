@@ -1,0 +1,509 @@
+//! The capture engine: platform-neutral, single-threaded.
+//!
+//! Signals from the platform are debounced into captures. Each capture reads the frontmost window
+//! through the [`Reader`], applies the privacy filter, redacts, dedupes into snapshots, and derives
+//! events (app switch, surface enter with dwell, text focus, typing start/end, paused).
+//! A poll every `poll_interval` seconds is the fallback when an app sends no notifications.
+
+use crate::config::{AppConfig, CaptureSettings};
+use crate::debounce::{Debouncer, Trigger};
+use crate::edits::{EditSession, EditTracker};
+use crate::normalize::{clean_lines, normalize_title, stable_hash};
+use crate::platform::{AppInfo, FocusInfo, Reader, Signal, SignalKind};
+use crate::privacy::{is_browser, Decision, PrivacyFilter, SurfaceInfo};
+use crate::redact::Redactor;
+use crate::store::{NewEvent, SnapshotInput, Store};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
+
+/// The surface currently in front, for dwell accounting.
+struct Current {
+    surface_id: i64,
+    event_id: i64,
+    entered_at: f64,
+}
+
+/// What we remember about a stored typing session.
+struct SessionMeta {
+    surface: SurfaceInfo,
+    surface_id: i64,
+    role: String,
+}
+
+pub type Logger = Box<dyn FnMut(&str)>;
+
+/// How long to wait for a loading page before storing it anyway, and how often to look again.
+const LOADING_WAIT: f64 = 3.0;
+const LOADING_RETRY: f64 = 0.4;
+
+pub struct Engine<R: Reader> {
+    reader: R,
+    store: Store,
+    filter: PrivacyFilter,
+    redactor: Redactor,
+    settings: CaptureSettings,
+    edits: EditTracker,
+    debouncer: Debouncer,
+    last_capture_at: f64,
+    last_bundle: Option<String>,
+    current: Option<Current>,
+    paused_reason: Option<&'static str>,
+    /// When the browser first reported the current page as still loading.
+    loading_since: Option<f64>,
+    /// Set by the person (menu bar "Pause capture"); checked before every read.
+    user_paused: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The last allowed (redacted) surface per process, used to attribute typing.
+    surface_by_pid: HashMap<i32, (i64, SurfaceInfo)>,
+    last_focus_key: Option<String>,
+    sessions: HashMap<String, SessionMeta>,
+    counters: BTreeMap<String, u64>,
+    last_heartbeat: f64,
+    logger: Option<Logger>,
+}
+
+impl<R: Reader> Engine<R> {
+    pub fn new(reader: R, mut store: Store, config: AppConfig) -> Self {
+        store.set_continuity_gap(config.capture.continuity_gap);
+        Engine {
+            reader,
+            store,
+            filter: PrivacyFilter::new(config.privacy),
+            redactor: Redactor::new(),
+            edits: EditTracker::new(config.capture.edit_idle_gap),
+            settings: config.capture,
+            debouncer: Debouncer::new(),
+            last_capture_at: f64::NEG_INFINITY,
+            last_bundle: None,
+            current: None,
+            paused_reason: None,
+            loading_since: None,
+            user_paused: None,
+            surface_by_pid: HashMap::new(),
+            last_focus_key: None,
+            sessions: HashMap::new(),
+            counters: BTreeMap::new(),
+            last_heartbeat: 0.0,
+            logger: None,
+        }
+    }
+
+    pub fn set_logger(&mut self, logger: Logger) {
+        self.logger = Some(logger);
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn counters(&self) -> &BTreeMap<String, u64> {
+        &self.counters
+    }
+
+    fn log(&mut self, msg: &str) {
+        if let Some(l) = self.logger.as_mut() {
+            l(msg);
+        }
+    }
+
+    fn count(&mut self, key: &str) {
+        *self.counters.entry(key.to_string()).or_default() += 1;
+    }
+
+    // ---- signals and timing ----
+
+    pub fn on_signal(&mut self, sig: &Signal, now: f64) {
+        let d = self.settings.event_debounce;
+        match sig.kind {
+            SignalKind::AppActivated => self.debouncer.push(Trigger::AppSwitch, sig.at, d),
+            SignalKind::WindowChanged => self.debouncer.push(Trigger::Window, sig.at, d),
+            SignalKind::TitleChanged => self.debouncer.push(Trigger::Title, sig.at, d),
+            SignalKind::LoadComplete => self.debouncer.push(Trigger::Load, sig.at, d),
+            SignalKind::FocusChanged => {
+                self.field_signal(sig.pid, now, true);
+                self.debouncer.push(Trigger::Focus, sig.at, d);
+            }
+            SignalKind::ValueChanged => {
+                self.field_signal(sig.pid, now, false);
+                self.debouncer.push(Trigger::Value, sig.at, self.settings.value_debounce);
+            }
+        }
+    }
+
+    /// Shares the "paused by the person" flag (menu bar). While set, nothing is read or stored.
+    pub fn set_pause_flag(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.user_paused = Some(flag);
+    }
+
+    fn is_user_paused(&self) -> bool {
+        self.user_paused.as_ref().is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    /// Runs whatever is due: a debounced capture, else the poll fallback; then closes idle typing.
+    pub fn tick(&mut self, now: f64) {
+        if let Some((trigger, at)) = self.debouncer.take_due(now) {
+            self.capture(trigger, at, now);
+        } else if self.debouncer.deadline().is_none() && now - self.last_capture_at >= self.settings.poll_interval - 1e-9 {
+            self.poll_field(now);
+            self.capture(Trigger::Poll, now, now);
+        }
+        self.edits.expire_idle(now);
+        self.drain_edits();
+    }
+
+    /// Absolute time of the next scheduled work.
+    pub fn next_wakeup(&self, _now: f64) -> f64 {
+        let poll = self.last_capture_at + self.settings.poll_interval;
+        // A pending event capture replaces the poll.
+        self.debouncer.deadline().unwrap_or(poll)
+    }
+
+    /// Closes open typing sessions and the current dwell (daemon exit).
+    pub fn shutdown(&mut self, now: f64) {
+        self.edits.close_all(crate::edits::Outcome::Idle);
+        self.drain_edits();
+        self.close_current(now);
+        let _ = self.store.set_meta("stopped_at", &now.to_string());
+    }
+
+    /// Writes liveness and counters for `lens status`.
+    pub fn heartbeat(&mut self, now: f64) {
+        self.last_heartbeat = now;
+        let _ = self.store.set_meta("heartbeat_at", &now.to_string());
+        let _ = self.store.set_meta("counters", &serde_json::to_string(&self.counters).unwrap_or_default());
+        let _ = self.store.set_meta("last_skip_reason", self.paused_reason.unwrap_or(""));
+    }
+
+    /// The daemon loop: wait for a signal or the next deadline, handle it, repeat until `stop`.
+    /// A panic inside one step is logged and the loop continues.
+    pub fn run(mut self, rx: Receiver<Signal>, stop: &AtomicBool) {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let now = crate::now();
+            let wait = (self.next_wakeup(now) - now).clamp(0.0, 1.0);
+            let received = rx.recv_timeout(Duration::from_secs_f64(wait));
+            let step = catch_unwind(AssertUnwindSafe(|| {
+                match received {
+                    Ok(sig) => {
+                        self.on_signal(&sig, crate::now());
+                        // Drain whatever else arrived in the same burst before capturing.
+                        while let Ok(more) = rx.try_recv() {
+                            self.on_signal(&more, crate::now());
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return false,
+                }
+                let now = crate::now();
+                self.tick(now);
+                if now - self.last_heartbeat >= 5.0 {
+                    self.heartbeat(now);
+                }
+                true
+            }));
+            match step {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => {
+                    self.count("panic");
+                    self.log("panic in capture step; continuing");
+                }
+            }
+        }
+        self.shutdown(crate::now());
+        self.heartbeat(crate::now());
+    }
+
+    // ---- capture ----
+
+    fn redact(&self, s: &str) -> (String, i64) {
+        if self.filter.config.redact_secrets {
+            let (t, n) = self.redactor.redact(s);
+            (t, n as i64)
+        } else {
+            (s.to_string(), 0)
+        }
+    }
+
+    fn capture(&mut self, trigger: Trigger, trigger_at: f64, now: f64) {
+        self.last_capture_at = now;
+        if self.is_user_paused() {
+            self.last_bundle = None;
+            return self.pause("paused by user", trigger_at, trigger_at, None);
+        }
+        let Some(app) = self.reader.frontmost() else { return };
+        if let Decision::Skip(why) = self.filter.decide_app(&app.bundle_id) {
+            self.last_bundle = None;
+            if self.paused_reason != Some(why) {
+                // Bundle ids are metadata, never content; logging them makes skips diagnosable.
+                self.log(&format!("skip app {} ({}) trigger={}", app.bundle_id, app.pid, trigger.as_str()));
+            }
+            return self.pause(why, trigger_at, trigger_at, None);
+        }
+        let idle = self.reader.idle_seconds();
+        // On a call people listen without touching anything; an active microphone means present.
+        if trigger == Trigger::Poll && idle > self.settings.idle_seconds && !self.reader.in_call() {
+            // The person left about `idle` seconds ago: dwell ends then, the event is logged now.
+            return self.pause("user idle", now, now - idle, Some(&app));
+        }
+        let limits = self.settings.limits();
+        let Some(read) = self.reader.read_window(&app, &limits) else {
+            self.count("skip: no window");
+            return;
+        };
+        let raw = SurfaceInfo {
+            bundle_id: app.bundle_id.clone(),
+            app_name: app.name.clone(),
+            window_title: read.title.clone(),
+            url: read.url.clone(),
+            is_browser: is_browser(&app.bundle_id),
+            is_private_window: read.is_private,
+        };
+        if let Decision::Skip(why) = self.filter.decide(&raw) {
+            self.surface_by_pid.remove(&app.pid);
+            return self.pause(why, trigger_at, trigger_at, Some(&app));
+        }
+        // A half-loaded page is a transient: wait for it to settle instead of storing a
+        // fragment, but never longer than LOADING_WAIT (some pages never report done).
+        if read.loading {
+            if self.loading_since.is_none() {
+                self.log(&format!("page loading in {}, waiting up to {LOADING_WAIT}s trigger={}", app.bundle_id, trigger.as_str()));
+            }
+            let since = *self.loading_since.get_or_insert(trigger_at);
+            if now - since < LOADING_WAIT {
+                self.count("skip: page loading");
+                self.debouncer.push(trigger, now, LOADING_RETRY);
+                return;
+            }
+        }
+        self.loading_since = None;
+
+        let mut redactions = 0;
+        let mut surface = raw;
+        let (title, n) = self.redact(&surface.window_title);
+        surface.window_title = title;
+        redactions += n;
+        if let Some(u) = surface.url.take() {
+            let (u, n) = if self.filter.config.redact_secrets { self.redactor.redact_url(&u) } else { (u, 0) };
+            surface.url = Some(u);
+            redactions += n as i64;
+        }
+        let (text, n) = self.redact(&clean_lines(&read.lines));
+        redactions += n;
+        if text.is_empty() {
+            self.count("skip: empty text");
+            return;
+        }
+        let (hash_base, _) = self.redact(&clean_lines(&read.lines_without_focused));
+        let focused_name = read.focused.as_ref().and_then(|f| f.name.as_deref()).map(|n| self.redact(n).0);
+
+        if self.last_bundle.as_deref() != Some(app.bundle_id.as_str()) {
+            let from = self.last_bundle.replace(app.bundle_id.clone());
+            self.event(trigger_at, "app_switch", Some(&app), None, None, None, json!({ "from": from, "to": app.bundle_id }));
+        }
+
+        let input = SnapshotInput {
+            surface: surface.clone(),
+            text,
+            stable_hash: stable_hash(&hash_base),
+            focused_role: read.focused.as_ref().map(|f| f.role.clone()),
+            focused_name,
+            focused_path: read.focused.as_ref().map(|f| f.path.clone()),
+            trigger: trigger.as_str().to_string(),
+            trigger_at,
+            capture_ms: read.elapsed_ms,
+            redactions,
+        };
+        let r = match self.store.record_snapshot(&input, now) {
+            Ok(r) => r,
+            Err(e) => {
+                self.count("store error");
+                return self.log(&format!("store error: {e}"));
+            }
+        };
+        self.paused_reason = None;
+        self.surface_by_pid.insert(app.pid, (r.surface_id, surface.clone()));
+
+        if self.current.as_ref().map(|c| c.surface_id) != Some(r.surface_id) {
+            self.close_current(trigger_at);
+            let detail = json!({ "title": surface.window_title, "url": surface.url });
+            if let Some(event_id) = self.event(trigger_at, "surface_enter", Some(&app), Some(r.surface_id), None, None, detail) {
+                self.current = Some(Current { surface_id: r.surface_id, event_id, entered_at: trigger_at });
+            }
+        }
+        if r.is_new {
+            let chars = input.text.chars().count();
+            self.event(now, "snapshot", Some(&app), Some(r.surface_id), Some(r.snapshot_id), None,
+                       json!({ "trigger": trigger.as_str(), "chars": chars }));
+            self.count("snapshot new");
+            self.log(&format!(
+                "snapshot #{} new app={} trigger={} nodes={} chars={} walk={:.0}ms latency={:.0}ms{}{}",
+                r.snapshot_id, app.bundle_id, trigger.as_str(), read.node_count, chars, read.elapsed_ms,
+                (crate::now() - trigger_at) * 1000.0,
+                if read.truncated { " truncated" } else { "" },
+                if redactions > 0 { format!(" redactions={redactions}") } else { String::new() },
+            ));
+        } else {
+            self.count(if r.text_changed { "snapshot text updated" } else { "snapshot seen again" });
+        }
+        // Fallback for apps that send no focus notifications.
+        if let Some(f) = read.focused.as_ref()
+            && self.filter.allows_field(&f.role, f.subrole.as_deref()) {
+                let key = field_key(&surface, f);
+                self.focus_event(&key, &app, r.surface_id, f, trigger_at);
+            }
+    }
+
+    fn pause(&mut self, reason: &'static str, at: f64, dwell_end: f64, app: Option<&AppInfo>) {
+        self.store.break_continuity();
+        self.close_current(dwell_end);
+        if self.paused_reason != Some(reason) {
+            self.paused_reason = Some(reason);
+            self.event(at, "paused", app, None, None, None, json!({ "reason": reason }));
+            self.log(&format!("paused: {reason}"));
+        }
+        self.count(&format!("skip: {reason}"));
+    }
+
+    fn close_current(&mut self, at: f64) {
+        if let Some(c) = self.current.take() {
+            let dwell = (at - c.entered_at).max(0.0);
+            if let Err(e) = self.store.close_dwell(c.event_id, c.surface_id, dwell) {
+                self.log(&format!("store error: {e}"));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn event(&mut self, at: f64, kind: &str, app: Option<&AppInfo>, surface_id: Option<i64>, snapshot_id: Option<i64>,
+             edit_id: Option<i64>, detail: Value) -> Option<i64> {
+        let ev = NewEvent {
+            at,
+            kind: kind.to_string(),
+            bundle_id: app.map(|a| a.bundle_id.clone()),
+            app_name: app.map(|a| a.name.clone()),
+            surface_id,
+            snapshot_id,
+            edit_id,
+            detail,
+        };
+        match self.store.log_event(&ev) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                self.log(&format!("store error: {e}"));
+                None
+            }
+        }
+    }
+
+    // ---- typing ----
+
+    /// The focused text field of the frontmost app, if typing there may be recorded.
+    fn allowed_field(&mut self, pid: Option<i32>) -> Option<(AppInfo, i64, SurfaceInfo, FocusInfo, String)> {
+        let app = self.reader.frontmost()?;
+        if pid.is_some_and(|p| p != app.pid) {
+            return None;
+        }
+        let (surface_id, surface) = self.surface_by_pid.get(&app.pid)?.clone();
+        let field = self.reader.focused_field(&app)?;
+        if !self.filter.allows_field(&field.focus.role, field.focus.subrole.as_deref()) {
+            return None;
+        }
+        let mut value = field.value;
+        if value.chars().count() > self.settings.max_chars {
+            value = value.chars().take(self.settings.max_chars).collect();
+        }
+        Some((app, surface_id, surface, field.focus, value))
+    }
+
+    fn field_signal(&mut self, pid: i32, now: f64, is_focus: bool) {
+        if self.is_user_paused() {
+            return;
+        }
+        let Some((app, surface_id, surface, focus, value)) = self.allowed_field(Some(pid)) else { return };
+        let key = field_key(&surface, &focus);
+        if is_focus {
+            self.edits.focus(&key, &value, now);
+            self.focus_event(&key, &app, surface_id, &focus, now);
+        } else {
+            self.focus_event(&key, &app, surface_id, &focus, now);
+            self.note_value(&key, &value, &app, surface_id, &surface, &focus, now);
+        }
+        self.drain_edits();
+    }
+
+    /// Poll fallback for apps that send no value notifications.
+    fn poll_field(&mut self, now: f64) {
+        if self.is_user_paused() {
+            return;
+        }
+        let Some((app, surface_id, surface, focus, value)) = self.allowed_field(None) else { return };
+        let key = field_key(&surface, &focus);
+        self.note_value(&key, &value, &app, surface_id, &surface, &focus, now);
+        self.drain_edits();
+    }
+
+    fn focus_event(&mut self, key: &str, app: &AppInfo, surface_id: i64, focus: &FocusInfo, at: f64) {
+        if self.last_focus_key.as_deref() == Some(key) {
+            return;
+        }
+        self.last_focus_key = Some(key.to_string());
+        let name = focus.name.as_deref().map(|n| self.redact(n).0);
+        self.event(at, "text_focus", Some(app), Some(surface_id), None, None,
+                   json!({ "role": focus.role, "name": name, "path": focus.path }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn note_value(&mut self, key: &str, value: &str, app: &AppInfo, surface_id: i64, surface: &SurfaceInfo,
+                  focus: &FocusInfo, now: f64) {
+        let Some(session) = self.edits.change(key, value, now) else { return };
+        let is_new = !self.sessions.contains_key(&session.id);
+        self.sessions.insert(session.id.clone(), SessionMeta { surface: surface.clone(), surface_id, role: focus.role.clone() });
+        if let Some(edit_id) = self.store_edit(&session)
+            && is_new {
+                self.event(session.started_at, "typing_start", Some(app), Some(surface_id), None, Some(edit_id),
+                           json!({ "role": focus.role }));
+            }
+    }
+
+    fn store_edit(&mut self, s: &EditSession) -> Option<i64> {
+        let meta = self.sessions.get(&s.id)?;
+        let (surface, role) = (meta.surface.clone(), meta.role.clone());
+        let mut safe = s.clone();
+        safe.before = self.redact(&s.before).0;
+        safe.after = self.redact(&s.after).0;
+        safe.deleted_fragments = s.deleted_fragments.iter().map(|f| self.redact(f).0).collect();
+        match self.store.record_edit(&safe, &surface, Some(&role)) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                self.log(&format!("edit store error: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Stores the final state of sessions the tracker closed and logs `typing_end`.
+    fn drain_edits(&mut self) {
+        for s in self.edits.drain_closed() {
+            let Some(edit_id) = self.store_edit(&s) else { continue };
+            let Some(meta) = self.sessions.remove(&s.id) else { continue };
+            let app = AppInfo { pid: 0, bundle_id: meta.surface.bundle_id.clone(), name: meta.surface.app_name.clone() };
+            self.event(s.updated_at, "typing_end", Some(&app), Some(meta.surface_id), None, Some(edit_id),
+                       json!({ "outcome": s.outcome.as_str(), "edits": s.edit_count, "chars": s.after.chars().count() }));
+            self.count(&format!("typing {}", s.outcome.as_str()));
+            if self.last_focus_key.as_deref() == Some(s.field_key.as_str()) && s.outcome != crate::edits::Outcome::Cleared {
+                self.last_focus_key = None;
+            }
+        }
+    }
+}
+
+/// Identifies one text field: app, window (minus unread counters), control path and name.
+pub fn field_key(surface: &SurfaceInfo, f: &FocusInfo) -> String {
+    format!("{}|{}|{}|{}", surface.bundle_id, normalize_title(&surface.window_title), f.path, f.name.as_deref().unwrap_or(""))
+}

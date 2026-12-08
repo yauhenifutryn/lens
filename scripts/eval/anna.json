@@ -1,0 +1,12 @@
+{
+  "now": "2026-12-06 11:40:00",
+  "in_front": {"app": "Safari", "title": "Re: Koi demo - Gmail", "url": "https://mail.google.com/mail/u/0/#inbox/abc",
+    "focused_field": "Message Body",
+    "text": "Re: Koi demo\nAnna Kowalska <anna@example.com>\nto me\nHi Jenya, thanks for the intro call. Can you confirm the demo on Thursday at 15:00 CET, and send the pricing for 50 seats before then? Also, does Koi keep data on the laptop?\nBest, Anna\nReply\nForward"},
+  "pages_read_before": [
+    {"app": "Safari", "title": "Koi pricing - Notion", "url": "https://www.notion.so/koi-pricing",
+     "text": "Koi pricing (draft)\nStarter: 20 EUR per seat per month\nTeam (25+ seats): 15 EUR per seat per month\nAnnual billing: 2 months free"}
+  ],
+  "typing": [],
+  "events": []
+}
