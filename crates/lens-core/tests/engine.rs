@@ -420,3 +420,30 @@ fn text_already_in_the_chat_before_typing_is_not_proof_of_a_send() {
     e.tick(115.2);
     assert_eq!(e.store().recent_edits(0.0, 10).unwrap()[0].outcome, "blurred");
 }
+
+#[test]
+fn an_email_reply_typed_in_several_goes_counts_once_when_the_thread_shows_it() {
+    // Gmail: the reply box closes on send instead of emptying, and the user left it twice while writing.
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(chatgpt());
+    r.0.borrow_mut().window = Some(chat(&["Ryan: here is my booking link"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 100.0), 100.0);
+    e.tick(100.2);
+    type_into(&mut e, &r, composer(), &[(111.0, "Great, I booked"), (112.0, "Great, I booked a slot on the 17th")]);
+    r.0.borrow_mut().field = Some(FieldRead { focus: new_chat_composer(), value: "\n".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, 113.0), 113.0);
+    // Back to the reply box, which still holds the first part.
+    r.0.borrow_mut().field = Some(FieldRead { focus: composer(), value: "Great, I booked a slot on the 17th".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, 120.0), 120.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "Great, I booked a slot on the 17th at 5 pm. Speak soon".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 121.0), 121.0);
+    // Send: the box goes away and the thread shows the message.
+    r.0.borrow_mut().field = Some(FieldRead { focus: new_chat_composer(), value: "\n".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, 123.0), 123.0);
+    r.0.borrow_mut().window = Some(chat(&["Ryan: here is my booking link", "Great, I booked a slot on the 17th at 5 pm. Speak soon", "Message sent"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 125.0), 125.0);
+    e.tick(125.2);
+    let edits = e.store().recent_edits(0.0, 10).unwrap();
+    let sent: Vec<&str> = edits.iter().filter(|x| x.outcome == "cleared").map(|x| x.after.as_str()).collect();
+    assert_eq!(sent, vec!["Great, I booked a slot on the 17th at 5 pm. Speak soon"], "one send, not one per go: {edits:?}");
+}

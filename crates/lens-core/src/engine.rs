@@ -544,8 +544,15 @@ impl<R: Reader> Engine<R> {
     fn confirm_seen_sends(&mut self, bundle: &str, now: f64) {
         let Some((at, shown)) = self.shown.get(bundle).cloned() else { return };
         let pending = std::mem::take(&mut self.unconfirmed);
+        // A message typed in several goes (the user left the box and came back) is one message: an
+        // earlier go whose text a later go in the same field carries on is never a send of its own.
+        let later: Vec<(String, f64, String)> = pending.iter().map(|(s, _)| (s.field_key.clone(), s.started_at, words(&s.after))).collect();
         for (mut s, meta) in pending {
             if now - s.updated_at > SEEN_SENT_WINDOW {
+                continue;
+            }
+            let own = words(&s.after);
+            if later.iter().any(|(k, t, w)| *k == s.field_key && *t > s.started_at && w.len() > own.len() && w.contains(&own)) {
                 continue;
             }
             let text = words(&s.after);
