@@ -447,3 +447,24 @@ fn an_email_reply_typed_in_several_goes_counts_once_when_the_thread_shows_it() {
     let sent: Vec<&str> = edits.iter().filter(|x| x.outcome == "cleared").map(|x| x.after.as_str()).collect();
     assert_eq!(sent, vec!["Great, I booked a slot on the 17th at 5 pm. Speak soon"], "one send, not one per go: {edits:?}");
 }
+
+#[test]
+fn a_one_time_code_is_kept_out_of_typing_and_window_text() {
+    let (_d, r, mut e) = setup();
+    let code_field = FocusInfo { role: "AXTextField".into(), subrole: None, name: Some("Kod SMS z 15.12.2026".into()), path: "AXWindow > AXWebArea > AXTextField".into() };
+    r.0.borrow_mut().app = Some(safari());
+    let mut w = window("Bank - potwierdzenie", Some("https://bank.example/confirm"), &["Potwierdź przelew", "Kod SMS z 15.12.2026"]);
+    w.lines.push("81026622".into());
+    w.focused = Some(code_field.clone());
+    r.0.borrow_mut().window = Some(w);
+    r.0.borrow_mut().field = Some(FieldRead { focus: code_field, value: "".into() });
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 100.0), 100.0);
+    e.tick(100.2);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "81026622".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 1, 101.0), 101.0);
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 140.0), 140.0);
+    e.tick(140.2);
+    assert!(e.store().recent_edits(0.0, 10).unwrap().is_empty(), "no typing recorded in a code field");
+    assert!(e.store().search("81026622", 10).unwrap().is_empty(), "the code is not in the window text");
+    assert_eq!(e.store().search("przelew", 10).unwrap().len(), 1, "the rest of the page is");
+}

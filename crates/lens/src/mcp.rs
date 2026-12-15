@@ -30,7 +30,7 @@ user names Lens ('my lens', 'use Lens'), use these tools rather than any other m
 knowledge.\n\nRouting: current_context for right now; recent_activity for the last minutes up to a day, as visits; \
 attention for time and focus over hours; day_summary for a whole day ('what did I do yesterday') as a written \
 overview with each hour; search_memory for a topic, person or phrase across all history; timeline \
-for the order of actions (before_last_send for 'before I sent that', at for a clock time); read_session for one \
+typing for everything typed in a window, by status (sent, not sent); timeline for the order of actions (before_last_send for 'before I sent that', at for a clock time); read_session for one \
 app's screen record over a known time window; get_snapshot (one id or several) for the full text behind any visit or \
 hit, with around='words' for just the relevant lines, and edit_ids for the full text of something typed.\n\nTyping \
 carries a status: 'sent' means the message left the box (the field emptied, or the text then appeared in the \
@@ -86,6 +86,66 @@ fn event_json(e: &EventRow) -> Value {
     v
 }
 
+fn strip_nulls(mut v: Value) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        o.retain(|_, x| !x.is_null());
+    }
+    v
+}
+
+/// The event log as an agent should read it: snapshot events folded into the window they belong to,
+/// runs of pauses merged, and the re-entry into the same window after a short idle pause dropped
+/// (its time in view added to the first entry). Empty fields are left out.
+pub(crate) fn compact_events(events: &[EventRow]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut last_enter: Option<(usize, Option<i64>)> = None;
+    let mut paused_since_enter = false;
+    for e in events {
+        match e.kind.as_str() {
+            "snapshot" => {
+                if let Some((i, sid)) = last_enter
+                    && sid == e.surface_id
+                {
+                    // The first snapshot of a visit, and the latest one when the window kept changing.
+                    let slot = if out[i]["snapshot_id"].is_null() { "snapshot_id" } else { "latest_snapshot_id" };
+                    out[i][slot] = json!(e.snapshot_id);
+                    continue;
+                }
+            }
+            "paused" => {
+                paused_since_enter = true;
+                if let Some(prev) = out.last_mut()
+                    && prev["kind"] == "paused"
+                    && prev["detail"] == e.detail
+                {
+                    prev["until"] = json!(when(e.at));
+                    prev["count"] = json!(prev["count"].as_i64().unwrap_or(1) + 1);
+                    continue;
+                }
+            }
+            "surface_enter" => {
+                if let Some((i, sid)) = last_enter
+                    && paused_since_enter
+                    && sid == e.surface_id
+                {
+                    let total = out[i]["dwell_s"].as_f64().unwrap_or(0.0) + e.dwell_s.unwrap_or(0.0);
+                    out[i]["dwell_s"] = json!(total.round());
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if e.kind != "paused" {
+            paused_since_enter = false;
+        }
+        if e.kind == "surface_enter" {
+            last_enter = Some((out.len(), e.surface_id));
+        }
+        out.push(event_json(e));
+    }
+    out.into_iter().map(strip_nulls).collect()
+}
+
 /// One typing session for a tool result: what was typed, where, and whether it was sent.
 pub(crate) fn typing_json(e: &EditRow, max_chars: usize) -> Value {
     json!({ "edit_id": e.id, "app": e.app_name, "title": e.window_title, "url": e.url, "field": e.field_name,
@@ -114,7 +174,7 @@ pub struct SearchArgs {
     pub app: Option<String>,
     #[schemars(description = "Only hits on screen or typed at or after this local time ('2026-12-07 09:30', '09:30' for today, or 'today' / 'yesterday')")]
     pub since: Option<String>,
-    #[schemars(description = "Only hits from before this local time, same formats")]
+    #[schemars(description = "Only hits from before this local time, same formats; a bare date means the end of that day")]
     pub until: Option<String>,
     #[schemars(description = "'relevance' (default) or 'newest'")]
     pub sort: Option<String>,
@@ -165,6 +225,20 @@ pub struct RecentArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TypingArgs {
+    #[schemars(description = "Window start, local time ('2026-12-07 09:30', '09:30' for today, '2026-12-07' or 'today' / 'yesterday' for the whole day)")]
+    pub from: String,
+    #[schemars(description = "Window end, same formats (a bare date means the end of that day); default now")]
+    pub to: Option<String>,
+    #[schemars(description = "Only this app, any case")]
+    pub app: Option<String>,
+    #[schemars(description = "'sent', 'not_sent', 'search' or 'all' (default: sent and not_sent, no searches)")]
+    pub status: Option<String>,
+    #[schemars(description = "Max sessions, newest first, default 50, max 200")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DayArgs {
     #[schemars(description = "Local date as YYYY-MM-DD, or 'today' / 'yesterday'; default today")]
     pub date: Option<String>,
@@ -194,6 +268,9 @@ pub(crate) fn parse_local(t: &str) -> Result<f64, String> {
         "yesterday" => return midnight(Local::now().date_naive() - chrono::Duration::days(1)).ok_or_else(|| "no local midnight".into()),
         _ => {}
     }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d") {
+        return midnight(d).ok_or_else(|| format!("no such local date '{t}'"));
+    }
     let dt = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
         .iter()
         .find_map(|f| NaiveDateTime::parse_from_str(t, f).ok())
@@ -203,6 +280,15 @@ pub(crate) fn parse_local(t: &str) -> Result<f64, String> {
         })
         .ok_or_else(|| format!("cannot read time '{t}': use 'YYYY-MM-DD HH:MM' or 'HH:MM'"))?;
     Local.from_local_datetime(&dt).earliest().map(|d| d.timestamp() as f64).ok_or_else(|| format!("no such local time '{t}'"))
+}
+
+/// The end of a window: like `parse_local`, but a whole day ('2026-12-07', 'today', 'yesterday')
+/// means the end of that day.
+pub(crate) fn parse_end(t: &str) -> Result<f64, String> {
+    let start = parse_local(t)?;
+    let whole_day = matches!(t.trim(), "today" | "yesterday") || chrono::NaiveDate::parse_from_str(t.trim(), "%Y-%m-%d").is_ok();
+    // The next local midnight, whatever the day's length (DST).
+    Ok(if whole_day { parse_local(&when(start + 26.0 * 3600.0)[..10])? } else { start })
 }
 
 pub(crate) fn snapshot_json(x: &lens_core::store::SnapshotRow, max_chars: usize) -> Value {
@@ -234,6 +320,8 @@ pub fn current_context_value(minutes: f64) -> Result<Value, String> {
     let events = s.events(since, f64::MAX, 400).map_err(|e| e.to_string())?;
     let mut chrome = std::collections::HashMap::new();
     let front_text = latest.map(|l| clean_text(&s, &mut chrome, &l.app_name, &l.text));
+    let compact = compact_events(&events);
+    let recent_events = compact[compact.len().saturating_sub(40)..].to_vec();
     Ok(json!({
         "now": when(now),
         "capture": { "paused_reason": st.meta.get("last_skip_reason"), "last_snapshot": st.last_snapshot_at.map(when) },
@@ -248,7 +336,7 @@ pub fn current_context_value(minutes: f64) -> Result<Value, String> {
             "updated": when(e.updated_at) })).collect::<Vec<_>>(),
         "recent_surfaces": s.dwell_by_surface(since).map_err(|e| e.to_string())?.iter().take(12).map(|d| json!({
             "app": d.app_name, "title": d.window_title, "url": d.url, "seconds": d.seconds.round() })).collect::<Vec<_>>(),
-        "events": events.iter().rev().take(40).rev().map(event_json).collect::<Vec<_>>(),
+        "events": recent_events,
     }))
 }
 
@@ -316,7 +404,7 @@ actually on screen; reading the session beats searching when you know the time a
         let t0 = std::time::Instant::now();
         out("read_session", t0, (|| {
             let from = parse_local(&a.from)?;
-            let to = match a.to.as_deref() { Some(t) => parse_local(t)?, None => lens_core::now() };
+            let to = match a.to.as_deref() { Some(t) => parse_end(t)?, None => lens_core::now() };
             let s = store()?;
             let rows = s.session(&a.app, from, to, a.limit.unwrap_or(10).clamp(1, 20)).map_err(|e| e.to_string())?;
             let mut chrome = std::collections::HashMap::new();
@@ -349,7 +437,7 @@ actually on screen; reading the session beats searching when you know the time a
             let f = SearchFilter {
                 app: a.app.clone().filter(|x| !x.trim().is_empty()),
                 since: a.since.as_deref().map(parse_local).transpose()?,
-                until: a.until.as_deref().map(parse_local).transpose()?,
+                until: a.until.as_deref().map(parse_end).transpose()?,
                 newest_first: a.sort.as_deref().is_some_and(|x| x.eq_ignore_ascii_case("newest")),
             };
             let hits = store()?.search_with(&a.query, &f, a.limit.unwrap_or(10).clamp(1, 50)).map_err(|e| e.to_string())?;
@@ -363,6 +451,31 @@ actually on screen; reading the session beats searching when you know the time a
                 }
                 v
             }).collect::<Vec<_>>()))
+        })())
+    }
+
+    #[tool(description = "Everything the user typed in a time window (a day, an afternoon), newest first, each with app, \
+window, field, text and status: sent (the message left the box), not_sent (left in the field or abandoned) or search \
+(address and search boxes). Use for 'what did I send today', 'what did I write to X but not send', 'what did I type \
+this morning'. Open get_snapshot edit_ids for a long text in full.")]
+    fn typing(&self, Parameters(a): Parameters<TypingArgs>) -> String {
+        let t0 = std::time::Instant::now();
+        out("typing", t0, (|| {
+            let from = parse_local(&a.from)?;
+            let to = match a.to.as_deref() { Some(t) => parse_end(t)?, None => lens_core::now() };
+            let want = a.status.as_deref().unwrap_or("").trim().to_lowercase().replace([' ', '-'], "_");
+            let limit = a.limit.unwrap_or(50).clamp(1, 200);
+            let rows = store()?.edits_between(from, to, a.app.as_deref().filter(|x| !x.trim().is_empty()), 5000).map_err(|e| e.to_string())?;
+            let kept: Vec<Value> = rows.iter().filter(|e| !e.after.trim().is_empty()).map(|e| (e, typing_json(e, 600)))
+                .filter(|(_, v)| match want.as_str() {
+                    "all" => true,
+                    "sent" | "not_sent" | "search" => v["status"] == want.replace('_', " "),
+                    _ => v["status"] != "search",
+                })
+                .map(|(_, v)| v).collect();
+            let total = kept.len();
+            Ok(json!({ "from": when(from), "to": when(to), "total": total, "shown": total.min(limit),
+                "typing": kept.into_iter().take(limit).collect::<Vec<_>>() }))
         })())
     }
 
@@ -385,7 +498,7 @@ actually on screen; reading the session beats searching when you know the time a
                 (None, Some(t)) => s.events(t - minutes * 60.0, t, 2000),
                 (None, None) => s.events(lens_core::now() - minutes * 60.0, f64::MAX, 2000),
             }.map_err(|e| e.to_string())?;
-            Ok(json!({ "anchor_event_id": anchor, "until": at.map(when), "events": events.iter().map(event_json).collect::<Vec<_>>() }))
+            Ok(json!({ "anchor_event_id": anchor, "until": at.map(when), "events": compact_events(&events) }))
         })())
     }
 
@@ -422,6 +535,7 @@ lines near those words (good for long pages); edit_ids returns typing sessions i
             ids.extend(a.id);
             ids.truncate(10);
             let mut edit_ids = a.edit_ids.unwrap_or_default();
+            let dropped = edit_ids.len().saturating_sub(20);
             edit_ids.truncate(20);
             if ids.is_empty() && edit_ids.is_empty() {
                 return Err("give id, ids or edit_ids".into());
@@ -452,7 +566,11 @@ lines near those words (good for long pages); edit_ids returns typing sessions i
                     None => typed.push(json!({ "edit_id": id, "error": "no such typing session" })),
                 }
             }
-            Ok(json!({ "snapshots": found, "typing": typed }))
+            let mut v = json!({ "snapshots": found, "typing": typed });
+            if dropped > 0 {
+                v["note"] = json!(format!("only the first 20 edit_ids are returned; {dropped} left out, ask again for them"));
+            }
+            Ok(v)
         })())
     }
 }
@@ -544,6 +662,41 @@ pub fn run_http(port: u16, until_ctrl_c: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ev(id: i64, kind: &str, surface: Option<i64>, dwell: Option<f64>, snap: Option<i64>, detail: Value) -> EventRow {
+        EventRow { id, at: 1797300000.0 + id as f64, kind: kind.into(), bundle_id: None, app_name: Some("Claude".into()),
+            surface_id: surface, window_title: Some("w".into()), url: None, snapshot_id: snap, edit_id: None, dwell_s: dwell, detail }
+    }
+
+    #[test]
+    fn the_timeline_folds_snapshots_merges_pauses_and_drops_re_entries_after_idle() {
+        let idle = json!({ "reason": "user idle" });
+        let evs = vec![
+            ev(1, "surface_enter", Some(1), Some(5.0), None, json!({})),
+            ev(2, "snapshot", Some(1), None, Some(9), json!({})),
+            ev(3, "paused", None, None, None, idle.clone()),
+            ev(4, "surface_enter", Some(1), Some(3.0), None, json!({})),
+            ev(5, "snapshot", Some(1), None, Some(10), json!({})),
+            ev(6, "paused", None, None, None, idle.clone()),
+            ev(8, "surface_enter", Some(2), None, None, json!({})),
+            ev(9, "typing_end", Some(2), None, None, json!({ "outcome": "cleared" })),
+        ];
+        let c = compact_events(&evs);
+        let kinds: Vec<&str> = c.iter().map(|v| v["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, vec!["surface_enter", "paused", "surface_enter", "typing_end"]);
+        assert_eq!((c[0]["snapshot_id"].as_i64(), c[0]["latest_snapshot_id"].as_i64(), c[0]["dwell_s"].as_f64()), (Some(9), Some(10), Some(8.0)));
+        assert_eq!(c[1]["count"], 2);
+        assert_eq!(c[3]["status"], "sent");
+        assert!(c[2].get("snapshot_id").is_none(), "empty fields are left out");
+    }
+
+    #[test]
+    fn a_bare_date_is_a_whole_day() {
+        let start = parse_local("2026-12-07").unwrap();
+        assert_eq!(when(start), "2026-12-07 00:00:00");
+        assert_eq!(when(parse_end("2026-12-07").unwrap()), "2026-12-08 00:00:00");
+        assert_eq!(when(parse_end("2026-12-07 09:30").unwrap()), "2026-12-07 09:30:00");
+    }
 
     #[test]
     fn reads_local_times_in_the_formats_the_tools_print() {

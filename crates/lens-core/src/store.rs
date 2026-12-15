@@ -324,7 +324,7 @@ fn event_row(r: &Row) -> rusqlite::Result<EventRow> {
     })
 }
 
-const MARK_SENT: &str = "UPDATE events SET detail=json_set(detail, '$.outcome', 'cleared') WHERE edit_id=?1 AND kind='typing_end'";
+const MARK_SENT: &str = "UPDATE events SET detail=json_set(detail, '$.outcome', 'cleared', '$.chars', (SELECT length(after_text) FROM edits WHERE id=?1)) WHERE edit_id=?1 AND kind='typing_end'";
 
 impl Store {
     /// Opens (creating if needed) the database for writing. Used by the daemon.
@@ -345,6 +345,14 @@ impl Store {
     /// tracker before then took a send for a deletion: the session kept "\n" as its text and the message
     /// as its last deleted fragment, and ended idle or blurred. Those rows become sent messages.
     fn repair_newline_sends(&self) -> Result<()> {
+        // Sent events repaired by the first version kept the length of the "\n" they were filed with.
+        let chars_done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key='repair_sent_chars_v1'", [], |r| r.get(0)).optional()?;
+        if chars_done.is_none() {
+            self.conn.execute_batch(
+                "UPDATE events SET detail=json_set(detail, '$.chars', (SELECT length(after_text) FROM edits WHERE id=events.edit_id))
+                   WHERE kind='typing_end' AND edit_id IS NOT NULL AND json_extract(detail, '$.outcome')='cleared';
+                 INSERT INTO meta(key, value) VALUES('repair_sent_chars_v1', '1') ON CONFLICT(key) DO UPDATE SET value=excluded.value;")?;
+        }
         const KEY: &str = "repair_newline_sends_v1";
         let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
         if done.is_some() {

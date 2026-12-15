@@ -25,7 +25,7 @@ I've been using Goldfish, which does this really well. But I wanted my own: some
 ## How it works
 
 1. **Read.** Lens listens for accessibility events (window changes, focus, edits) and reads the window. Pages that are still loading are skipped and read again once they settle. A chat that keeps growing updates one record instead of piling up copies.
-2. **Filter.** Password fields, private browser windows, password managers, system prompts and sign-in pages are never read. API keys, tokens, private keys and card numbers are blanked out before anything is saved.
+2. **Filter.** Password fields, one-time code, PIN and card fields, private browser windows, password managers, system prompts and sign-in pages are never read. API keys, tokens, private keys and card numbers are blanked out before anything is saved.
 3. **Store.** SQLite with full-text search, in a folder only your user can open. Menu and button labels that repeat across an app's windows are learned per app and left out of what agents get, so they get the content, not the UI.
 4. **Serve.** An MCP server on your Mac, behind a token. Turn on the tunnel and a hosted agent can add Lens by URL.
 
@@ -37,6 +37,7 @@ I've been using Goldfish, which does this really well. But I wanted my own: some
 | `recent_activity` | Every page or window, newest first: how long you looked, how often you came back, which field you were in, the newest text. |
 | `day_summary` | A written summary of a day, with each hour's bullets and top windows. |
 | `attention` | Where your time and focus went: per app and site, longest focus, app switches, messages sent. |
+| `typing` | Everything you typed in a time window, marked sent, not sent or search. |
 | `timeline` | Everything you did, in order: before your last sent message, or up to a clock time. |
 | `search_memory` | Full-text search over everything you saw and typed, by app and time, best match or newest first. Typed hits say whether they were sent. |
 | `read_session` | One app's record over a stretch of time, without the app's own labels and showing only what changed. |

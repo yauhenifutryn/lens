@@ -300,6 +300,7 @@ fn sends_misfiled_as_deletions_by_the_old_tracker_are_repaired_once_on_open() {
     assert_eq!(s.sent_messages(0.0, 10).unwrap().len(), 1);
     let ev = s.events(0.0, f64::MAX, 10).unwrap();
     assert_eq!(ev[0].detail["outcome"], "cleared", "its typing_end event is repaired too");
+    assert_eq!(ev[0].detail["chars"], 29, "with the length of the message");
 }
 
 #[test]

@@ -310,7 +310,9 @@ impl<R: Reader> Engine<R> {
             surface.url = Some(u);
             redactions += n as i64;
         }
-        let (text, n) = self.redact(&clean_lines(&read.lines));
+        // A one-time code or PIN in the focused field stays out of the stored window text too.
+        let secret_focus = read.focused.as_ref().and_then(|f| f.name.as_deref()).is_some_and(crate::privacy::is_secret_field_name);
+        let (text, n) = self.redact(&clean_lines(if secret_focus { &read.lines_without_focused } else { &read.lines }));
         redactions += n;
         if text.is_empty() {
             self.count("skip: empty text");
@@ -372,7 +374,7 @@ impl<R: Reader> Engine<R> {
         }
         // Fallback for apps that send no focus notifications.
         if let Some(f) = read.focused.as_ref()
-            && self.filter.allows_field(&f.role, f.subrole.as_deref()) {
+            && self.filter.allows_field(&f.role, f.subrole.as_deref(), f.name.as_deref()) {
                 let key = field_key(&surface, f);
                 self.focus_event(&key, &app, r.surface_id, f, trigger_at);
             }
@@ -430,7 +432,7 @@ impl<R: Reader> Engine<R> {
         }
         let (surface_id, surface) = self.surface_by_pid.get(&app.pid)?.clone();
         let field = self.reader.focused_field(&app)?;
-        if !self.filter.allows_field(&field.focus.role, field.focus.subrole.as_deref()) {
+        if !self.filter.allows_field(&field.focus.role, field.focus.subrole.as_deref(), field.focus.name.as_deref()) {
             return None;
         }
         let mut value = field.value;

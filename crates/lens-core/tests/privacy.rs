@@ -82,11 +82,11 @@ fn denied_title_patterns_are_case_insensitive() {
 #[test]
 fn password_fields_are_never_tracked() {
     let f = PrivacyFilter::new(PrivacyConfig::default());
-    assert!(!f.allows_field("AXTextField", Some("AXSecureTextField")));
-    assert!(!f.allows_field("AXSecureTextField", None));
-    assert!(f.allows_field("AXTextArea", None));
-    assert!(f.allows_field("AXTextField", Some("AXSearchField")));
-    assert!(!f.allows_field("AXButton", None));
+    assert!(!f.allows_field("AXTextField", Some("AXSecureTextField"), None));
+    assert!(!f.allows_field("AXSecureTextField", None, None));
+    assert!(f.allows_field("AXTextArea", None, Some("Message to Anna")));
+    assert!(f.allows_field("AXTextField", Some("AXSearchField"), None));
+    assert!(!f.allows_field("AXButton", None, None));
 }
 
 #[test]
@@ -96,4 +96,15 @@ fn config_json_with_missing_keys_keeps_defaults() {
     assert_eq!(c.allow_apps, vec!["com.apple.Notes".to_string()]);
     assert!(c.skip_private_windows && c.redact_secrets);
     assert!(!c.deny_apps.is_empty());
+}
+
+#[test]
+fn one_time_code_pin_and_card_fields_are_never_tracked() {
+    let f = PrivacyFilter::new(PrivacyConfig::default());
+    for name in ["Kod SMS z 15.12.2026", "Enter verification code", "One-time code", "PIN", "Card number", "CVC"] {
+        assert!(!f.allows_field("AXTextField", None, Some(name)), "{name}");
+    }
+    for name in ["Message to Pinecone team", "Search", "Subject", "Ask anything"] {
+        assert!(f.allows_field("AXTextField", None, Some(name)), "{name}");
+    }
 }

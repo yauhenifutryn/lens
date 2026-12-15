@@ -179,7 +179,13 @@ pub fn day_view(d: NaiveDate) -> Result<Value, String> {
     let digests = s.digests(&day_key(d)).unwrap_or_default();
     let can_write = ready().is_ok();
     let day_summary = if can_write { day(d, true).unwrap_or_else(|_| day(d, false).ok().flatten()) } else { day(d, false)? };
-    let hours: Vec<Value> = rows_by_hour(&rows)
+    let by_hour = rows_by_hour(&rows);
+    // Hours inside the captured span with nothing on record: the screen was off, locked or idle.
+    let not_captured: Vec<String> = match (by_hour.keys().next(), by_hour.keys().last()) {
+        (Some(&a), Some(&b)) => (a..b).filter(|h| !by_hour.contains_key(h)).map(|h| format!("{:02}:00-{:02}:00", h, h + 1)).collect(),
+        _ => vec![],
+    };
+    let hours: Vec<Value> = by_hour
         .into_iter()
         .map(|(h, rows)| {
             let acts = activities(&rows);
@@ -198,7 +204,8 @@ pub fn day_view(d: NaiveDate) -> Result<Value, String> {
         "date": day_key(d),
         "day_summary": day_summary.map(|v| v["bullets"].clone()),
         "hours": hours,
-        "note": "Summaries are model-written overviews of captured screen text, not evidence. Open get_snapshot on a snapshot_id before quoting wording, numbers or names.",
+        "not_captured": not_captured,
+        "note": "Hours in not_captured have no record (screen off, locked or idle); nothing happened on this Mac that Lens saw. Summaries are model-written overviews of captured screen text, not evidence. Open get_snapshot on a snapshot_id before quoting wording, numbers or names.",
     }))
 }
 

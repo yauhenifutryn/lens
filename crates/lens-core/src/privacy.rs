@@ -156,13 +156,26 @@ impl PrivacyFilter {
         Decision::Allow
     }
 
-    /// Only plain text inputs are tracked for edits; password fields never are.
-    pub fn allows_field(&self, role: &str, subrole: Option<&str>) -> bool {
-        if role == "AXSecureTextField" || subrole == Some("AXSecureTextField") {
+    /// Only plain text inputs are tracked for edits; password fields never are, nor fields whose
+    /// name says they take a one-time code, PIN or card number.
+    pub fn allows_field(&self, role: &str, subrole: Option<&str>, name: Option<&str>) -> bool {
+        if role == "AXSecureTextField" || subrole == Some("AXSecureTextField") || name.is_some_and(is_secret_field_name) {
             return false;
         }
         EDITABLE_ROLES.contains(&role)
     }
+}
+
+/// Field names that mark a one-time code, PIN, card or similar secret (English and Polish).
+const SECRET_FIELD_WORDS: &[&str] = &[
+    "one-time", "one time", "otp", "verification code", "security code", "confirmation code", "auth code",
+    "authentication code", "sms code", "2fa", "passcode", "pin code", "cvv", "cvc", "card number", "credit card",
+    "kod sms", "kod weryfikacyjny", "kod autoryzacyjny", "kod jednorazowy", "kod potwierdzający", "numer karty", "hasło",
+];
+
+pub fn is_secret_field_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    SECRET_FIELD_WORDS.iter().any(|w| n.contains(w)) || n.split(|c: char| !c.is_alphanumeric()).any(|w| w == "pin")
 }
 
 pub const EDITABLE_ROLES: &[&str] = &["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"];
