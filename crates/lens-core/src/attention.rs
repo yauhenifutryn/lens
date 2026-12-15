@@ -69,7 +69,7 @@ pub fn summarize(events: &[EventRow], now: f64) -> Value {
         "top_surfaces": top_surfaces,
         "longest_focus": longest.map(|(e, s)| json!({ "app": e.app_name, "title": e.window_title, "url": e.url, "seconds": s.round() })),
         "app_switches": events.iter().filter(|e| e.kind == "app_switch").count(),
-        "messages_sent": events.iter().filter(|e| e.kind == "typing_end" && e.detail["outcome"] == "cleared").count(),
+        "messages_sent": events.iter().filter(|e| e.kind == "typing_end" && e.detail["outcome"] == "cleared" && e.detail["search"] != true).count(),
         "fills": events.iter().filter(|e| e.kind == "fill" && e.detail["ok"] == true).count(),
     })
 }

@@ -40,6 +40,25 @@ fn content(value: &str) -> &str {
     if value.chars().all(|c| matches!(c, '\n' | '\r' | '\u{200b}' | '\u{feff}')) { "" } else { value }
 }
 
+/// What an outcome means to a reader: "sent" (the field was emptied, or the text showed up in the
+/// conversation), "typing" (still open) or "not sent" (left in the field, or the field was left).
+pub fn status(outcome: &str) -> &'static str {
+    match outcome {
+        "cleared" => "sent",
+        "open" => "typing",
+        _ => "not sent",
+    }
+}
+
+/// A field key ("bundle|title|path|name") that belongs to a search or address box, not a message.
+pub fn is_search_field(field_key: &str) -> bool {
+    let mut parts = field_key.split('|');
+    let path = parts.nth(2).unwrap_or("");
+    let name = parts.next().unwrap_or("").to_lowercase();
+    path.contains("AXToolbar") || path.ends_with("AXSearchField") || path.ends_with("AXComboBox")
+        || name.contains("search") || name.contains("address") || name.contains("find")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Open,

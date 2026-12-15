@@ -90,6 +90,10 @@ pub struct Digest {
 #[derive(Debug, Clone, Serialize)]
 pub struct EditRow {
     pub id: i64,
+    /// The field's name (the last part of its key), e.g. "Message to Anna" or "smart search field".
+    pub field_name: Option<String>,
+    /// Typed into a search or address box rather than a message or document.
+    pub is_search: bool,
     pub app_name: String,
     pub window_title: String,
     pub url: Option<String>,
@@ -142,8 +146,23 @@ pub struct SearchHit {
     pub window_title: String,
     pub url: Option<String>,
     pub last_seen: f64,
+    /// When the text was first on screen (snapshots) or typing began (edits).
+    pub first_seen: f64,
     pub snippet: String,
     pub rank: f64,
+    /// Typing hits: the text typed (clipped) and the session outcome.
+    pub text: Option<String>,
+    pub outcome: Option<String>,
+}
+
+/// Narrows `Store::search_with`. App names match in any case.
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilter {
+    pub app: Option<String>,
+    pub since: Option<f64>,
+    pub until: Option<f64>,
+    /// Newest first instead of best match first.
+    pub newest_first: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -305,6 +324,8 @@ fn event_row(r: &Row) -> rusqlite::Result<EventRow> {
     })
 }
 
+const MARK_SENT: &str = "UPDATE events SET detail=json_set(detail, '$.outcome', 'cleared') WHERE edit_id=?1 AND kind='typing_end'";
+
 impl Store {
     /// Opens (creating if needed) the database for writing. Used by the daemon.
     pub fn open(path: &Path) -> Result<Store> {
@@ -315,7 +336,62 @@ impl Store {
             "INSERT INTO meta(key, value) VALUES('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [SCHEMA_VERSION.to_string()],
         )?;
-        Ok(Store { conn, tracker: SightingTracker::new(10.0), last_surface: None })
+        let store = Store { conn, tracker: SightingTracker::new(10.0), last_surface: None };
+        store.repair_newline_sends()?;
+        Ok(store)
+    }
+
+    /// One-time repair (2026-12-15): Claude and ChatGPT for Mac read an empty composer as "\n", and the
+    /// tracker before then took a send for a deletion: the session kept "\n" as its text and the message
+    /// as its last deleted fragment, and ended idle or blurred. Those rows become sent messages.
+    fn repair_newline_sends(&self) -> Result<()> {
+        const KEY: &str = "repair_newline_sends_v1";
+        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT e.id, e.deleted_fragments, s.window_title, s.app_name FROM edits e JOIN surfaces s ON s.id=e.surface_id
+             WHERE e.outcome IN ('idle','blurred') AND e.after_text <> '' AND trim(e.after_text, char(10,13,8203,65279)) = ''",
+        )?;
+        let rows: Vec<(i64, String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_>>()?;
+        drop(st);
+        let tx = self.conn.unchecked_transaction()?;
+        let mut fixed = 0;
+        for (id, frags, title, app) in rows {
+            let frags: Vec<String> = serde_json::from_str(&frags).unwrap_or_default();
+            let Some(text) = frags.last().map(|f| f.trim().to_string()) else { continue };
+            if text.chars().count() < 2 {
+                continue;
+            }
+            let rest: Vec<&String> = frags[..frags.len() - 1].iter().collect();
+            tx.execute("UPDATE edits SET after_text=?2, outcome='cleared', deleted_fragments=?3 WHERE id=?1",
+                       params![id, text, serde_json::to_string(&rest).unwrap_or_else(|_| "[]".into())])?;
+            tx.execute(MARK_SENT, [id])?;
+            tx.execute("DELETE FROM edits_fts WHERE rowid=?1", [id])?;
+            tx.execute("INSERT INTO edits_fts(rowid, after_text, deleted, window_title, app_name) VALUES(?1,?2,?3,?4,?5)",
+                       params![id, text, rest.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"), title, app])?;
+            fixed += 1;
+        }
+        // Older typing_end events do not say whether the field was a search or address box.
+        let mut st = tx.prepare("SELECT ev.id, e.field_key FROM events ev JOIN edits e ON e.id=ev.edit_id WHERE ev.kind='typing_end'")?;
+        let keyed: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?;
+        drop(st);
+        for (ev, key) in keyed {
+            if crate::edits::is_search_field(&key) {
+                tx.execute("UPDATE events SET detail=json_set(detail, '$.search', json('true')) WHERE id=?1", [ev])?;
+            }
+        }
+        tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   params![KEY, fixed.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A typing session found to be sent after its typing_end was logged: the event says so too.
+    pub fn mark_sent(&self, edit_id: i64) -> Result<()> {
+        self.conn.execute(MARK_SENT, [edit_id])?;
+        Ok(())
     }
 
     /// Opens an existing database read-only. Used by the CLI while the daemon writes.
@@ -613,15 +689,32 @@ impl Store {
     }
 
     pub fn recent_edits(&self, since: f64, limit: i64) -> Result<Vec<EditRow>> {
-        let mut st = self.conn.prepare(
+        self.edits_between(since, f64::MAX, None, limit)
+    }
+
+    /// One typing session by id.
+    pub fn edit(&self, id: i64) -> Result<Option<EditRow>> {
+        Ok(self.edits_where("e.id = ?1", params![id], 1)?.pop())
+    }
+
+    /// Typing sessions last updated in `[from, to]`, newest first, optionally for one app (any case).
+    pub fn edits_between(&self, from: f64, to: f64, app: Option<&str>, limit: i64) -> Result<Vec<EditRow>> {
+        self.edits_where("e.updated_at >= ?1 AND e.updated_at <= ?2 AND (?3 IS NULL OR lower(s.app_name)=lower(?3))",
+                         params![from, to, app], limit)
+    }
+
+    fn edits_where(&self, cond: &str, args: &[&dyn rusqlite::ToSql], limit: i64) -> Result<Vec<EditRow>> {
+        let mut st = self.conn.prepare(&format!(
             "SELECT e.id, s.app_name, s.window_title, s.url, e.field_role, e.before_text, e.after_text,
-               e.deleted_fragments, e.edit_count, e.outcome, e.started_at, e.updated_at
+               e.deleted_fragments, e.edit_count, e.outcome, e.started_at, e.updated_at, e.field_key
              FROM edits e JOIN surfaces s ON s.id=e.surface_id
-             WHERE e.updated_at >= ?1 ORDER BY e.updated_at DESC LIMIT ?2",
-        )?;
-        st.query_map(params![since, limit], |r| {
+             WHERE {cond} ORDER BY e.updated_at DESC LIMIT {limit}"))?;
+        st.query_map(args, |r| {
             let frags: String = r.get(7)?;
+            let key: String = r.get(12)?;
             Ok(EditRow {
+                field_name: key.rsplit('|').next().filter(|n| !n.is_empty()).map(str::to_string),
+                is_search: crate::edits::is_search_field(&key),
                 id: r.get(0)?,
                 app_name: r.get(1)?,
                 window_title: r.get(2)?,
@@ -649,12 +742,14 @@ impl Store {
              FROM edits e JOIN surfaces s ON s.id=e.surface_id
              WHERE e.outcome='cleared' AND e.updated_at >= ?1 ORDER BY e.updated_at DESC LIMIT ?2",
         )?;
-        st.query_map(params![since, limit], |r| {
+        let rows = st.query_map(params![since, limit * 3], |r| {
             let surface_title: String = r.get(1)?;
             let key: String = r.get(2)?;
             let title = key.split('|').nth(1).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or(surface_title);
-            Ok(crate::fill::SentMessage { app: r.get(0)?, title, url: r.get(3)?, at: r.get(4)?, text: r.get(5)? })
-        })?.collect()
+            Ok((key, crate::fill::SentMessage { app: r.get(0)?, title, url: r.get(3)?, at: r.get(4)?, text: r.get(5)? }))
+        })?.collect::<Result<Vec<_>>>()?;
+        // An address bar or search box empties on Enter too; that is a search, not a message.
+        Ok(rows.into_iter().filter(|(k, _)| !crate::edits::is_search_field(k)).map(|(_, m)| m).take(limit.max(0) as usize).collect())
     }
 
     /// Events with `since <= at <= until`, in the order they happened.
@@ -691,8 +786,7 @@ impl Store {
             .collect()
     }
 
-    /// Full-text search over window text and typing, best matches first.
-/// Hits for any of `terms` (snapshots and typing) last seen since `since`, best first, with
+    /// Hits for any of `terms` (snapshots and typing) last seen since `since`, best first, with
     /// longer snippets than `search`: the context the fill looks up for the people and topics in front.
     pub fn search_any(&self, terms: &[String], since: f64, limit: i64) -> Result<Vec<SearchHit>> {
         let q: Vec<String> = terms
@@ -707,7 +801,7 @@ impl Store {
         let q = q.join(" OR ");
         let hit = |kind: HitKind| {
             move |r: &Row| -> rusqlite::Result<SearchHit> {
-                Ok(SearchHit { kind, id: r.get(0)?, app_name: r.get(1)?, window_title: r.get(2)?, url: r.get(3)?, last_seen: r.get(4)?, snippet: r.get(5)?, rank: r.get(6)? })
+                Ok(SearchHit { kind, id: r.get(0)?, app_name: r.get(1)?, window_title: r.get(2)?, url: r.get(3)?, last_seen: r.get(4)?, snippet: r.get(5)?, rank: r.get(6)?, text: None, outcome: None, first_seen: r.get(4)? })
             }
         };
         let mut st = self.conn.prepare(
@@ -729,10 +823,21 @@ impl Store {
         Ok(hits)
     }
 
+    /// Full-text search over window text and typing, best matches first.
     pub fn search(&self, query: &str, limit: i64) -> Result<Vec<SearchHit>> {
+        self.search_with(query, &SearchFilter::default(), limit)
+    }
+
+    /// Full-text search over window text and typing, narrowed by app and time, best match or newest
+    /// first. Typing hits carry the typed text and the outcome.
+    pub fn search_with(&self, query: &str, f: &SearchFilter, limit: i64) -> Result<Vec<SearchHit>> {
         let Some(q) = fts_query(query) else { return Ok(vec![]) };
+        let (since, until) = (f.since.unwrap_or(f64::MIN), f.until.unwrap_or(f64::MAX));
+        // Fetch more than asked when filtering, so the best matches inside the filter are not cut early.
+        let fetch = if f.app.is_some() || f.since.is_some() || f.until.is_some() || f.newest_first { limit.max(1) * 20 } else { limit };
         let hit = |kind: HitKind| {
             move |r: &Row| -> rusqlite::Result<SearchHit> {
+                let text: Option<String> = r.get(7)?;
                 Ok(SearchHit {
                     kind,
                     id: r.get(0)?,
@@ -742,25 +847,36 @@ impl Store {
                     last_seen: r.get(4)?,
                     snippet: r.get(5)?,
                     rank: r.get(6)?,
+                    text: text.map(|t| if t.chars().count() > 600 { format!("{}…", t.chars().take(600).collect::<String>()) } else { t }),
+                    outcome: r.get(8)?,
+                    first_seen: r.get(9)?,
                 })
             }
         };
-        let mut st = self.conn.prepare(
+        let order = if f.newest_first { "n.last_seen_at DESC" } else { "rank" };
+        let mut st = self.conn.prepare(&format!(
             "SELECT n.id, s.app_name, s.window_title, s.url, n.last_seen_at,
-               snippet(snapshots_fts, -1, '[', ']', '…', 14), bm25(snapshots_fts, 1.0, 2.0, 1.0, 1.0) AS rank
+               snippet(snapshots_fts, -1, '[', ']', '…', 14), bm25(snapshots_fts, 1.0, 2.0, 1.0, 1.0) AS rank, NULL, NULL, n.first_seen_at
              FROM snapshots_fts JOIN snapshots n ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
-             WHERE snapshots_fts MATCH ?1 ORDER BY rank LIMIT ?2",
-        )?;
-        let mut hits: Vec<SearchHit> = st.query_map(params![q, limit], hit(HitKind::Snapshot))?.collect::<Result<_>>()?;
-        let mut st = self.conn.prepare(
+             WHERE snapshots_fts MATCH ?1 AND (?3 IS NULL OR lower(s.app_name)=lower(?3))
+               AND n.last_seen_at >= ?4 AND n.first_seen_at <= ?5
+             ORDER BY {order} LIMIT ?2"))?;
+        let mut hits: Vec<SearchHit> = st.query_map(params![q, fetch, f.app, since, until], hit(HitKind::Snapshot))?.collect::<Result<_>>()?;
+        let order = if f.newest_first { "e.updated_at DESC" } else { "rank" };
+        let mut st = self.conn.prepare(&format!(
             "SELECT e.id, s.app_name, s.window_title, s.url, e.updated_at,
-               snippet(edits_fts, -1, '[', ']', '…', 14), bm25(edits_fts) AS rank
+               snippet(edits_fts, -1, '[', ']', '…', 14), bm25(edits_fts) AS rank, e.after_text, e.outcome, e.started_at
              FROM edits_fts JOIN edits e ON e.id=edits_fts.rowid JOIN surfaces s ON s.id=e.surface_id
-             WHERE edits_fts MATCH ?1 ORDER BY rank LIMIT ?2",
-        )?;
-        hits.extend(st.query_map(params![q, limit], hit(HitKind::Edit))?.collect::<Result<Vec<_>>>()?);
-        // bm25 is lower-is-better; the two indexes score on the same scale, close enough to interleave.
-        hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+             WHERE edits_fts MATCH ?1 AND (?3 IS NULL OR lower(s.app_name)=lower(?3))
+               AND e.updated_at >= ?4 AND e.started_at <= ?5
+             ORDER BY {order} LIMIT ?2"))?;
+        hits.extend(st.query_map(params![q, fetch, f.app, since, until], hit(HitKind::Edit))?.collect::<Result<Vec<_>>>()?);
+        if f.newest_first {
+            hits.sort_by(|a, b| b.last_seen.total_cmp(&a.last_seen));
+        } else {
+            // bm25 is lower-is-better; the two indexes score on the same scale, close enough to interleave.
+            hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+        }
         hits.truncate(limit.max(0) as usize);
         Ok(hits)
     }

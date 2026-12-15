@@ -362,7 +362,7 @@ fn main() -> ExitCode {
             let store = match open_store() { Ok(s) => s, Err(e) => return fail(e) };
             let anchor = if before_send {
                 let evs = store.events(0.0, f64::MAX, 100_000).unwrap_or_default();
-                match evs.iter().rev().find(|e| e.kind == "typing_end" && e.detail["outcome"] == "cleared") {
+                match evs.iter().rev().find(|e| e.kind == "typing_end" && e.detail["outcome"] == "cleared" && e.detail["search"] != true) {
                     Some(e) => Some(e.id),
                     None => return fail("no sent message (typing_end with outcome cleared) recorded yet"),
                 }

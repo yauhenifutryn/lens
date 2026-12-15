@@ -113,7 +113,7 @@ fn day(date: Option<String>) -> Result<Value, String> {
         .collect();
     let edits = s.recent_edits(start, 2000).map_err(|e| e.to_string())?;
     let typed: Vec<Value> = edits.iter().filter(|e| e.updated_at < end).take(40).map(|e| json!({
-        "app": e.app_name, "title": e.window_title, "field": e.field_role, "outcome": e.outcome,
+        "app": e.app_name, "title": e.window_title, "field": e.field_role, "outcome": if e.is_search { "search" } else { e.outcome.as_str() },
         "text": clip(&e.after, 240), "edits": e.edit_count, "at": when(e.updated_at),
     })).collect();
     let days: Vec<Value> = s.days().map_err(|e| e.to_string())?.into_iter().map(|(d, n)| json!({ "date": d, "snapshots": n })).collect();

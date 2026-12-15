@@ -521,7 +521,8 @@ impl<R: Reader> Engine<R> {
             let Some(meta) = self.sessions.remove(&s.id) else { continue };
             let app = AppInfo { pid: 0, bundle_id: meta.surface.bundle_id.clone(), name: meta.surface.app_name.clone() };
             self.event(s.updated_at, "typing_end", Some(&app), Some(meta.surface_id), None, Some(edit_id),
-                       json!({ "outcome": s.outcome.as_str(), "edits": s.edit_count, "chars": s.after.chars().count() }));
+                       json!({ "outcome": s.outcome.as_str(), "edits": s.edit_count, "chars": s.after.chars().count(),
+                               "search": crate::edits::is_search_field(&s.field_key) }));
             self.count(&format!("typing {}", s.outcome.as_str()));
             if self.last_focus_key.as_deref() == Some(s.field_key.as_str()) && s.outcome != crate::edits::Outcome::Cleared {
                 self.last_focus_key = None;
@@ -555,6 +556,9 @@ impl<R: Reader> Engine<R> {
             }
             s.outcome = crate::edits::Outcome::Cleared;
             if let Some(edit_id) = self.store_edit_with(&s, &meta) {
+                if let Err(e) = self.store.mark_sent(edit_id) {
+                    self.log(&format!("edit store error: {e}"));
+                }
                 let app = AppInfo { pid: 0, bundle_id: meta.surface.bundle_id.clone(), name: meta.surface.app_name.clone() };
                 self.event(now, "typing_sent_seen", Some(&app), Some(meta.surface_id), None, Some(edit_id),
                            json!({ "chars": s.after.chars().count() }));

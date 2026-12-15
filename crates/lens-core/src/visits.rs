@@ -148,3 +148,54 @@ pub fn head_tail(text: &str, head: usize, tail_max: usize) -> String {
     }
     format!("{top}[…]\n{}", tail(text, tail_max))
 }
+
+const STOPWORDS: &[&str] = &["the", "and", "for", "with", "that", "this", "from", "was", "are", "you", "what", "did", "not", "but", "has", "had", "have"];
+
+/// The lines of `text` that contain `query` as a phrase or, when the phrase is not there, any of its
+/// words (any case; words of 3+ letters, common words left out), each with `context` lines either
+/// side; separate windows are joined by "…". None when nothing occurs.
+pub fn around(text: &str, query: &str, context: usize) -> Option<String> {
+    let phrase = query.trim().to_lowercase();
+    let words: Vec<String> = if !phrase.is_empty() && text.to_lowercase().contains(&phrase) {
+        vec![phrase]
+    } else {
+        query.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3)
+            .map(str::to_lowercase).filter(|w| !STOPWORDS.contains(&w.as_str())).collect()
+    };
+    if words.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let hits: Vec<usize> = lines.iter().enumerate()
+        .filter(|(_, l)| { let l = l.to_lowercase(); words.iter().any(|w| l.contains(w.as_str())) })
+        .map(|(i, _)| i).collect();
+    if hits.is_empty() {
+        return None;
+    }
+    // Merge overlapping or touching windows.
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    for i in hits {
+        let (a, b) = (i.saturating_sub(context), (i + context).min(lines.len() - 1));
+        match windows.last_mut() {
+            Some(w) if a <= w.1 + 1 => w.1 = w.1.max(b),
+            _ => windows.push((a, b)),
+        }
+    }
+    let mut out = Vec::new();
+    for (a, b) in windows {
+        if a > 0 && out.last() != Some(&"…") {
+            out.push("…");
+        }
+        out.extend(&lines[a..=b]);
+        if b + 1 < lines.len() {
+            out.push("…");
+        }
+    }
+    Some(out.join("\n"))
+}
+
+/// The lines of `next` that `prev` did not have: what changed on screen between two snapshots.
+pub fn new_lines(prev: &str, next: &str) -> String {
+    let seen: std::collections::HashSet<&str> = prev.lines().map(str::trim).collect();
+    next.lines().filter(|l| !l.trim().is_empty() && !seen.contains(l.trim())).collect::<Vec<_>>().join("\n")
+}

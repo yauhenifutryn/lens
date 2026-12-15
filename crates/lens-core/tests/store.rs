@@ -1,7 +1,7 @@
-use lens_core::edits::EditTracker;
+use lens_core::edits::{status, EditSession, EditTracker, Outcome};
 use lens_core::normalize::stable_hash;
 use lens_core::privacy::SurfaceInfo;
-use lens_core::store::{fts_query, HitKind, NewEvent, SnapshotInput, Store};
+use lens_core::store::{fts_query, HitKind, NewEvent, SearchFilter, SnapshotInput, Store};
 
 fn temp_store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
@@ -258,4 +258,95 @@ fn search_any_matches_any_term_within_the_window() {
     assert_eq!(hits[0].window_title, "rooms");
     assert!(hits[0].snippet.contains("[UW]"));
     assert!(s.search_any(&[], 0.0, 10).unwrap().is_empty());
+}
+
+fn session(id: &str, key: &str, after: &str, frags: &[&str], outcome: Outcome, at: f64) -> EditSession {
+    EditSession { id: id.into(), field_key: key.into(), before: String::new(), after: after.into(),
+        deleted_fragments: frags.iter().map(|f| f.to_string()).collect(), edit_count: 3, started_at: at - 5.0, updated_at: at, outcome }
+}
+fn claude() -> SurfaceInfo {
+    SurfaceInfo { bundle_id: "com.anthropic.claudefordesktop".into(), app_name: "Claude".into(), window_title: "Claude".into(),
+        url: Some("https://claude.ai/epitaxy/local_a".into()), is_browser: false, is_private_window: false }
+}
+
+#[test]
+fn sends_misfiled_as_deletions_by_the_old_tracker_are_repaired_once_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lens.db");
+    {
+        let mut s = Store::open(&path).unwrap();
+        let key = "com.anthropic.claudefordesktop|Claude|AXWindow > AXTextArea|Prompt";
+        // What the old tracker stored for a send: the composer left as "\n", the message as the last deletion.
+        s.record_edit(&session("a", key, "\n", &["\n", "ship it live and set the goal"], Outcome::Idle, 100.0), &claude(), Some("AXTextArea")).unwrap();
+        // A real draft, and a short deletion, stay as they are.
+        s.record_edit(&session("b", key, "still thinking about this", &[], Outcome::Blurred, 200.0), &claude(), Some("AXTextArea")).unwrap();
+        s.record_edit(&session("c", key, "\n", &[" "], Outcome::Idle, 300.0), &claude(), Some("AXTextArea")).unwrap();
+        // Backspaced to truly empty: a deletion, not a send.
+        s.record_edit(&session("d", key, "", &["delete me please"], Outcome::Idle, 400.0), &claude(), Some("AXTextArea")).unwrap();
+        let first = s.recent_edits(0.0, 10).unwrap().into_iter().find(|e| e.updated_at == 100.0).unwrap().id;
+        s.log_event(&NewEvent { at: 100.0, kind: "typing_end".into(), bundle_id: None, app_name: Some("Claude".into()), surface_id: None,
+            snapshot_id: None, edit_id: Some(first), detail: serde_json::json!({ "outcome": "idle" }) }).unwrap();
+    }
+    // A database from before the repair existed.
+    rusqlite::Connection::open(&path).unwrap().execute("DELETE FROM meta WHERE key='repair_newline_sends_v1'", []).unwrap();
+    let s = Store::open(&path).unwrap();
+    let edits = s.recent_edits(0.0, 10).unwrap();
+    let by = |t: f64| edits.iter().find(|e| e.updated_at == t).unwrap();
+    assert_eq!((by(100.0).after.as_str(), by(100.0).outcome.as_str()), ("ship it live and set the goal", "cleared"));
+    assert_eq!(by(200.0).outcome, "blurred");
+    assert_eq!(by(300.0).outcome, "idle");
+    assert_eq!(by(400.0).outcome, "idle");
+    assert_eq!(s.search("goal", 10).unwrap().len(), 1, "the repaired text is searchable");
+    assert_eq!(s.sent_messages(0.0, 10).unwrap().len(), 1);
+    let ev = s.events(0.0, f64::MAX, 10).unwrap();
+    assert_eq!(ev[0].detail["outcome"], "cleared", "its typing_end event is repaired too");
+}
+
+#[test]
+fn search_filters_by_app_and_time_and_edit_hits_carry_their_text_and_status() {
+    let (_d, mut s) = temp_store();
+    s.record_snapshot(&input("venue budget for the meetup", "Budget", ""), 100.0).unwrap();
+    let mut safari = surface("Venues", Some("https://x.com/v"), "com.apple.Safari");
+    safari.app_name = "Safari".into();
+    s.record_snapshot(&input_on("venue options Norblina", safari, ""), 500.0).unwrap();
+    let key = "com.anthropic.claudefordesktop|Claude|AXWindow > AXTextArea|Prompt";
+    s.record_edit(&session("e", key, "what venue should we pick", &[], Outcome::Cleared, 900.0), &claude(), Some("AXTextArea")).unwrap();
+
+    let all = s.search_with("venue", &SearchFilter::default(), 10).unwrap();
+    assert_eq!(all.len(), 3);
+    let edit = all.iter().find(|h| h.kind == HitKind::Edit).unwrap();
+    assert_eq!(edit.text.as_deref(), Some("what venue should we pick"));
+    assert_eq!(edit.outcome.as_deref(), Some("cleared"));
+    assert_eq!(status("cleared"), "sent");
+    assert_eq!(status("blurred"), "not sent");
+
+    let notes = s.search_with("venue", &SearchFilter { app: Some("notes".into()), ..Default::default() }, 10).unwrap();
+    assert_eq!(notes.len(), 1, "app name, any case");
+    let window = s.search_with("venue", &SearchFilter { since: Some(400.0), until: Some(600.0), ..Default::default() }, 10).unwrap();
+    assert_eq!(window.iter().map(|h| h.last_seen).collect::<Vec<_>>(), vec![500.0]);
+    let newest = s.search_with("venue", &SearchFilter { newest_first: true, ..Default::default() }, 10).unwrap();
+    assert_eq!(newest.iter().map(|h| h.last_seen).collect::<Vec<_>>(), vec![900.0, 500.0, 100.0]);
+}
+
+#[test]
+fn typing_is_listed_by_time_and_app_and_search_boxes_are_recognised() {
+    let (_d, mut s) = temp_store();
+    let key = "com.anthropic.claudefordesktop|Claude|AXWindow > AXTextArea|Prompt";
+    s.record_edit(&session("m", key, "please fix the build", &[], Outcome::Cleared, 100.0), &claude(), Some("AXTextArea")).unwrap();
+    let safari = SurfaceInfo { bundle_id: "com.apple.Safari".into(), app_name: "Safari".into(), window_title: "Start".into(), url: None, is_browser: true, is_private_window: false };
+    s.record_edit(&session("u", "com.apple.Safari|Start|AXWindow > AXToolbar > AXGroup > AXTextField|smart search field", "gmail.com", &[], Outcome::Blurred, 200.0), &safari, Some("AXTextField")).unwrap();
+    let rows = s.edits_between(0.0, 1000.0, None, 50).unwrap();
+    assert_eq!(rows.len(), 2);
+    let address = rows.iter().find(|e| e.app_name == "Safari").unwrap();
+    assert!(address.is_search, "address bar typing is a search, not a message");
+    assert!(!rows.iter().find(|e| e.app_name == "Claude").unwrap().is_search);
+    assert_eq!(address.field_name.as_deref(), Some("smart search field"));
+    assert_eq!(s.edits_between(0.0, 1000.0, Some("claude"), 50).unwrap().len(), 1);
+    assert!(s.edits_between(150.0, 1000.0, Some("claude"), 50).unwrap().is_empty());
+    let id = rows.iter().find(|e| e.app_name == "Claude").unwrap().id;
+    assert_eq!(s.edit(id).unwrap().unwrap().after, "please fix the build");
+    assert!(s.edit(9999).unwrap().is_none());
+    s.record_edit(&session("v", "com.apple.Safari|Start|AXWindow > AXToolbar > AXGroup > AXTextField|smart search field", "gmail.com", &[], Outcome::Cleared, 300.0), &safari, Some("AXTextField")).unwrap();
+    let sent: Vec<String> = s.sent_messages(0.0, 10).unwrap().into_iter().map(|m| m.text).collect();
+    assert_eq!(sent, vec!["please fix the build".to_string()], "an address bar entry is not a sent message");
 }

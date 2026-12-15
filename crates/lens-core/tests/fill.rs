@@ -200,7 +200,7 @@ fn sent_messages_from_this_conversation_and_related_ones_elsewhere_are_kept() {
     assert!(texts.iter().any(|t| t.contains("Back from the trip")), "older messages in the same conversation count too");
     assert!(texts.iter().any(|t| t.contains("20,500")), "related message in another app is kept");
     assert!(!texts.iter().any(|t| t.contains("Dinner")), "unrelated, older message elsewhere is left out");
-    assert!(!texts.iter().any(|t| *t == "ok"), "one-word messages are noise");
+    assert!(!texts.contains(&"ok"), "one-word messages are noise");
     let elsewhere = got.iter().find(|v| v["text"].as_str().unwrap().contains("20,500")).unwrap();
     assert!(elsewhere["where"].as_str().unwrap().contains("Winter meetup budget"), "says where it was sent: {elsewhere}");
     assert_eq!(got[0]["when"], "1 min ago");

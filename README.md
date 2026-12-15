@@ -37,10 +37,10 @@ I've been using Goldfish, which does this really well. But I wanted my own: some
 | `recent_activity` | Every page or window, newest first: how long you looked, how often you came back, which field you were in, the newest text. |
 | `day_summary` | A written summary of a day, with each hour's bullets and top windows. |
 | `attention` | Where your time and focus went: per app and site, longest focus, app switches, messages sent. |
-| `timeline` | Everything you did, in order, including what happened right before your last sent message. |
-| `search_memory` | Full-text search over everything you saw and typed. |
-| `read_session` | One app's full record over a stretch of time. |
-| `get_snapshot` | One or more captured pages in full. |
+| `timeline` | Everything you did, in order: before your last sent message, or up to a clock time. |
+| `search_memory` | Full-text search over everything you saw and typed, by app and time, best match or newest first. Typed hits say whether they were sent. |
+| `read_session` | One app's record over a stretch of time, without the app's own labels and showing only what changed. |
+| `get_snapshot` | Captured pages in full, or only the lines around given words; typing sessions in full. |
 
 The server tells the agent what Lens is for, so it reaches for Lens on questions about your own recent work without being told. Every call is logged as one line without any content, so you can see which agent used it and when.
 

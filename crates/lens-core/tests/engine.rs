@@ -379,6 +379,8 @@ fn a_message_that_shows_up_in_the_chat_after_its_composer_was_replaced_counts_as
     e.tick(115.2);
     let edits = e.store().recent_edits(0.0, 10).unwrap();
     assert_eq!((edits[0].after.as_str(), edits[0].outcome.as_str()), ("summarise the board notes for Monday", "cleared"));
+    let ends: Vec<_> = e.store().events(0.0, f64::MAX, 100).unwrap().into_iter().filter(|x| x.kind == "typing_end").collect();
+    assert_eq!(ends.last().unwrap().detail["outcome"], "cleared", "the typing_end event says sent too, for counts and anchors");
 }
 
 #[test]

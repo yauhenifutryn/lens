@@ -263,7 +263,7 @@ function typed(v){
   if(!d.typed.length){v.append(el('div','empty','Nothing typed this day.'));return}
   const l=el('div','list');
   d.typed.forEach(t=>{const r=el('div','item'),h=el('div','h');
-    h.append(document.createTextNode(t.at.slice(11,16)+'  ·  '+t.app+(t.title?' · '+t.title:'')+(t.outcome==='cleared'?'  ·  sent or cleared':'')));
+    h.append(document.createTextNode(t.at.slice(11,16)+'  ·  '+t.app+(t.title?' · '+t.title:'')+(t.outcome==='cleared'?'  ·  sent':'')));
     r.append(h,el('div','b',t.text||'(empty)'));l.append(r)});
   v.append(l);
 }

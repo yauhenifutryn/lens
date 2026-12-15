@@ -10,7 +10,8 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use chrono::{Local, TimeZone};
 use lens_core::config::Paths;
-use lens_core::store::{EventRow, Store};
+use lens_core::edits::status;
+use lens_core::store::{EditRow, EventRow, SearchFilter, Store};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::transport::streamable_http_server::{session::local::LocalSessionManager, StreamableHttpServerConfig,
@@ -29,8 +30,12 @@ user names Lens ('my lens', 'use Lens'), use these tools rather than any other m
 knowledge.\n\nRouting: current_context for right now; recent_activity for the last minutes up to a day, as visits; \
 attention for time and focus over hours; day_summary for a whole day ('what did I do yesterday') as a written \
 overview with each hour; search_memory for a topic, person or phrase across all history; timeline \
-for the order of actions (before_last_send for 'before I sent that'); read_session for one app's full screen \
-record over a known time window; get_snapshot (one id or several) for the full text behind any visit or hit.\n\nRules: times are local. Excerpts are partial: open get_snapshot before quoting exact wording or \
+for the order of actions (before_last_send for 'before I sent that', at for a clock time); read_session for one \
+app's screen record over a known time window; get_snapshot (one id or several) for the full text behind any visit or \
+hit, with around='words' for just the relevant lines, and edit_ids for the full text of something typed.\n\nTyping \
+carries a status: 'sent' means the message left the box (the field emptied, or the text then appeared in the \
+conversation); 'not sent' means it was left in the field or abandoned. Call something sent only when its status is \
+sent.\n\nRules: times are local. Excerpts are partial: open get_snapshot before quoting exact wording or \
 numbers, and cite snapshot ids. If Lens has nothing, say so instead of guessing. If the user asks whether Lens \
 works, call current_context and attention and report exactly what came back, including empty results and errors.";
 
@@ -70,11 +75,33 @@ fn out(tool: &str, started: std::time::Instant, v: Result<Value, String>) -> Str
 }
 
 fn event_json(e: &EventRow) -> Value {
-    json!({
+    let mut v = json!({
         "id": e.id, "time": when(e.at), "kind": e.kind, "app": e.app_name, "title": e.window_title,
         "url": e.url, "snapshot_id": e.snapshot_id, "edit_id": e.edit_id,
         "dwell_s": e.dwell_s.map(|d| d.round()), "detail": e.detail,
-    })
+    });
+    if let Some(o) = e.detail.get("outcome").and_then(Value::as_str) {
+        v["status"] = json!(status(o));
+    }
+    v
+}
+
+/// One typing session for a tool result: what was typed, where, and whether it was sent.
+pub(crate) fn typing_json(e: &EditRow, max_chars: usize) -> Value {
+    json!({ "edit_id": e.id, "app": e.app_name, "title": e.window_title, "url": e.url, "field": e.field_name,
+        "status": if e.is_search { "search" } else { status(&e.outcome) }, "outcome": e.outcome,
+        "text": clip(&e.after, max_chars), "started": when(e.started_at), "updated": when(e.updated_at) })
+}
+
+/// Typing in a window, split the way questions about it are asked: messages sent, drafts left
+/// unsent, and what went into search and address boxes.
+fn typing_groups(edits: &[EditRow], sent_max: usize, other_max: usize) -> Value {
+    let sent: Vec<Value> = edits.iter().filter(|e| !e.is_search && e.outcome == "cleared").take(sent_max).map(|e| typing_json(e, 600)).collect();
+    let drafts: Vec<Value> = edits.iter().filter(|e| !e.is_search && e.outcome != "cleared" && !e.after.trim().is_empty())
+        .take(other_max).map(|e| typing_json(e, 600)).collect();
+    let searches: Vec<Value> = edits.iter().filter(|e| e.is_search && !e.after.trim().is_empty()).take(other_max)
+        .map(|e| json!({ "edit_id": e.id, "app": e.app_name, "text": clip(&e.after, 120), "time": when(e.updated_at) })).collect();
+    json!({ "sent": sent, "not_sent": drafts, "searches": searches })
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -83,6 +110,14 @@ pub struct SearchArgs {
     pub query: String,
     #[schemars(description = "Max results, default 10")]
     pub limit: Option<i64>,
+    #[schemars(description = "Only this app, any case (e.g. 'slack', 'Google Chrome')")]
+    pub app: Option<String>,
+    #[schemars(description = "Only hits on screen or typed at or after this local time ('2026-12-07 09:30', '09:30' for today, or 'today' / 'yesterday')")]
+    pub since: Option<String>,
+    #[schemars(description = "Only hits from before this local time, same formats")]
+    pub until: Option<String>,
+    #[schemars(description = "'relevance' (default) or 'newest'")]
+    pub sort: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -105,6 +140,8 @@ pub struct TimelineArgs {
     pub before_event_id: Option<i64>,
     #[schemars(description = "Anchor on the last sent message (typing_end with outcome cleared)")]
     pub before_last_send: Option<bool>,
+    #[schemars(description = "Local clock time the window ends at ('14:05' for today, or '2026-12-07 14:05'): 'what was I doing at 2pm'")]
+    pub at: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -113,6 +150,10 @@ pub struct SnapshotArgs {
     pub id: Option<i64>,
     #[schemars(description = "Several snapshot ids at once (up to 10); batch when several candidates look relevant")]
     pub ids: Option<Vec<i64>>,
+    #[schemars(description = "Words to look for: return only the lines around them instead of the whole text (full text when none match)")]
+    pub around: Option<String>,
+    #[schemars(description = "Typing sessions by edit_id (from search hits of kind edit, typing lists or timeline events): full text and status")]
+    pub edit_ids: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -139,12 +180,20 @@ pub struct SessionArgs {
     pub to: Option<String>,
     #[schemars(description = "Max snapshots in time order, default 10, max 20")]
     pub limit: Option<i64>,
+    #[schemars(description = "Words to look for: each snapshot shows only the lines around them")]
+    pub around: Option<String>,
 }
 
 /// Parses local times as the tools print them: "YYYY-MM-DD HH:MM[:SS]" or "HH:MM[:SS]" (today).
 pub(crate) fn parse_local(t: &str) -> Result<f64, String> {
     use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
     let t = t.trim();
+    let midnight = |d: chrono::NaiveDate| d.and_hms_opt(0, 0, 0).and_then(|x| Local.from_local_datetime(&x).earliest()).map(|x| x.timestamp() as f64);
+    match t {
+        "today" => return midnight(Local::now().date_naive()).ok_or_else(|| "no local midnight".into()),
+        "yesterday" => return midnight(Local::now().date_naive() - chrono::Duration::days(1)).ok_or_else(|| "no local midnight".into()),
+        _ => {}
+    }
     let dt = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
         .iter()
         .find_map(|f| NaiveDateTime::parse_from_str(t, f).ok())
@@ -193,9 +242,10 @@ pub fn current_context_value(minutes: f64) -> Result<Value, String> {
             "focused_field": l.focused_name, "seen": when(l.last_seen),
             // Top and end: a chat's newest messages are at the bottom and must never be the part cut.
             "text": lens_core::visits::head_tail(front_text.as_deref().unwrap_or(&l.text), 1000, 5000) })),
-        "typing": edits.iter().take(5).map(|e| json!({
-            "app": e.app_name, "title": e.window_title, "outcome": e.outcome, "before": clip(&e.before, 500),
-            "after": clip(&e.after, 1500), "deleted": e.deleted_fragments, "updated": when(e.updated_at) })).collect::<Vec<_>>(),
+        "typing": edits.iter().filter(|e| !e.is_search).take(5).map(|e| json!({
+            "edit_id": e.id, "app": e.app_name, "title": e.window_title, "status": status(&e.outcome), "outcome": e.outcome,
+            "before": clip(&e.before, 500), "after": clip(&e.after, 1500), "deleted": e.deleted_fragments,
+            "updated": when(e.updated_at) })).collect::<Vec<_>>(),
         "recent_surfaces": s.dwell_by_surface(since).map_err(|e| e.to_string())?.iter().take(12).map(|d| json!({
             "app": d.app_name, "title": d.window_title, "url": d.url, "seconds": d.seconds.round() })).collect::<Vec<_>>(),
         "events": events.iter().rev().take(40).rev().map(event_json).collect::<Vec<_>>(),
@@ -213,7 +263,7 @@ impl LensMcp {
     #[tool(description = "What the user was doing over the last N minutes (default 30): one entry per page or window, \
 newest first, with time in view, how many times they came back (visit_count), domain, the focused field \
 (focused_field, focused_role, focused_path: which thread, message box or form they were in) and the END of the latest \
-text (newest chat messages, last typed lines), plus recent typing. The cheap first probe for any question about \
+text (newest chat messages, last typed lines), plus typing split into sent messages, drafts not sent and searches. The cheap first probe for any question about \
 recent activity, including 'that thing I was just working on' asked from another app. The excerpt is an index, not \
 evidence: open get_snapshot on snapshot_id before quoting wording, numbers or message bodies. For messaging apps \
 (Slack, WhatsApp, Telegram, Gmail, Teams, LinkedIn) always open the snapshot. For older periods use attention, \
@@ -224,7 +274,7 @@ search_memory or read_session.")]
             let s = store()?;
             let since = lens_core::now() - a.minutes.unwrap_or(30.0).clamp(1.0, 24.0 * 60.0) * 60.0;
             let snaps = s.recent(since, 600).map_err(|e| e.to_string())?;
-            let edits = s.recent_edits(since, 20).map_err(|e| e.to_string())?;
+            let edits = s.recent_edits(since, 400).map_err(|e| e.to_string())?;
             let mut chrome = std::collections::HashMap::new();
             let visits: Vec<Value> = lens_core::visits::visits(&snaps).iter().take(a.limit.unwrap_or(15).clamp(1, 40)).map(|v| json!({
                 "app": v.app, "title": v.title, "url": v.url, "domain": v.domain,
@@ -235,8 +285,7 @@ search_memory or read_session.")]
             })).collect();
             Ok(json!({
                 "visits": visits,
-                "typed": edits.iter().map(|e| json!({ "app": e.app_name, "title": e.window_title, "outcome": e.outcome,
-                    "after": clip(&e.after, 600), "updated": when(e.updated_at) })).collect::<Vec<_>>(),
+                "typed": typing_groups(&edits, 40, 20),
             }))
         })())
     }
@@ -260,30 +309,64 @@ get_snapshot. Hours not summarized yet show only their top windows.")]
     }
 
     #[tool(description = "The contiguous screen record of one app over a time window: its snapshots in time order with \
-full text. Use after recent_activity, attention or timeline told you WHEN something happened and you need what was \
+their text (app labels stripped; a window already shown earlier in the result shows only its new lines, flagged \
+only_new_lines; with around='words', only the lines near those words). Use after recent_activity, attention or timeline told you WHEN something happened and you need what was \
 actually on screen; reading the session beats searching when you know the time and the app.")]
     fn read_session(&self, Parameters(a): Parameters<SessionArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("read_session", t0, (|| {
             let from = parse_local(&a.from)?;
             let to = match a.to.as_deref() { Some(t) => parse_local(t)?, None => lens_core::now() };
-            let rows = store()?.session(&a.app, from, to, a.limit.unwrap_or(10).clamp(1, 20)).map_err(|e| e.to_string())?;
-            Ok(json!({ "app": a.app, "from": when(from), "to": when(to),
-                "snapshots": rows.iter().map(|x| snapshot_json(x, 12000)).collect::<Vec<_>>() }))
+            let s = store()?;
+            let rows = s.session(&a.app, from, to, a.limit.unwrap_or(10).clamp(1, 20)).map_err(|e| e.to_string())?;
+            let mut chrome = std::collections::HashMap::new();
+            // The app's own labels are stripped, and a snapshot of the same window as an earlier one in
+            // this session shows only its new lines: a chat's new messages, not the whole history again.
+            let mut last: std::collections::HashMap<(String, Option<String>), String> = std::collections::HashMap::new();
+            let snaps: Vec<Value> = rows.iter().map(|x| {
+                let clean = clean_text(&s, &mut chrome, &x.app_name, &x.text);
+                let key = (x.window_title.clone(), x.url.clone());
+                let (text, only_new) = match (a.around.as_deref(), last.get(&key)) {
+                    (Some(q), _) => (lens_core::visits::around(&clean, q, 6).unwrap_or_default(), false),
+                    (None, Some(prev)) => (lens_core::visits::new_lines(prev, &clean), true),
+                    (None, None) => (clean.clone(), false),
+                };
+                last.insert(key, clean);
+                let mut v = snapshot_json(x, 0);
+                v["text"] = json!(clip(&text, 12000));
+                v["only_new_lines"] = json!(only_new);
+                v
+            }).filter(|v| !(a.around.is_some() && v["text"] == "")).collect();
+            Ok(json!({ "app": a.app, "from": when(from), "to": when(to), "snapshots": snaps }))
         })())
     }
 
-    #[tool(description = "Search the user's own screen history in Lens (everything they saw or typed on their Mac, all history) for a topic, person, phrase, page or message. Returns snippets with snapshot ids; open get_snapshot before quoting.")]
+    #[tool(description = "Search the user's own screen history in Lens (everything they saw or typed on their Mac, all history) for a topic, person, phrase, page or message. Narrow with app, since, until; sort='newest' for the latest mention. Snapshot hits give ids for get_snapshot \
+(use around= the same words); typing hits (kind edit) give the typed text and status (sent or not sent). Open get_snapshot before quoting.")]
     fn search_memory(&self, Parameters(a): Parameters<SearchArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("search_memory", t0, (|| {
-            let hits = store()?.search(&a.query, a.limit.unwrap_or(10).clamp(1, 50)).map_err(|e| e.to_string())?;
-            Ok(json!(hits.iter().map(|h| json!({ "kind": h.kind, "id": h.id, "app": h.app_name, "title": h.window_title,
-                "url": h.url, "last_seen": when(h.last_seen), "snippet": h.snippet })).collect::<Vec<_>>()))
+            let f = SearchFilter {
+                app: a.app.clone().filter(|x| !x.trim().is_empty()),
+                since: a.since.as_deref().map(parse_local).transpose()?,
+                until: a.until.as_deref().map(parse_local).transpose()?,
+                newest_first: a.sort.as_deref().is_some_and(|x| x.eq_ignore_ascii_case("newest")),
+            };
+            let hits = store()?.search_with(&a.query, &f, a.limit.unwrap_or(10).clamp(1, 50)).map_err(|e| e.to_string())?;
+            Ok(json!(hits.iter().map(|h| {
+                let mut v = json!({ "kind": h.kind, "id": h.id, "app": h.app_name, "title": h.window_title,
+                    "url": h.url, "first_seen": when(h.first_seen), "last_seen": when(h.last_seen), "snippet": h.snippet });
+                if let Some(o) = &h.outcome {
+                    v["edit_id"] = json!(h.id);
+                    v["status"] = json!(status(o));
+                    v["typed"] = json!(h.text);
+                }
+                v
+            }).collect::<Vec<_>>()))
         })())
     }
 
-    #[tool(description = "Ordered event log. Use before_last_send=true for 'what was I doing before I sent that message', or before_event_id for any anchor.")]
+    #[tool(description = "Ordered event log. Use before_last_send=true for 'what was I doing before I sent that message', at='14:05' for a clock time, or before_event_id for any anchor. typing_end events carry status sent or not sent.")]
     fn timeline(&self, Parameters(a): Parameters<TimelineArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("timeline", t0, (|| {
@@ -291,29 +374,36 @@ actually on screen; reading the session beats searching when you know the time a
             let minutes = a.minutes.unwrap_or(10.0).clamp(0.5, 24.0 * 60.0);
             let anchor = if a.before_last_send.unwrap_or(false) {
                 let evs = s.events(lens_core::now() - 7.0 * 86400.0, f64::MAX, 100_000).map_err(|e| e.to_string())?;
-                Some(evs.iter().rev().find(|e| e.kind == "typing_end" && e.detail["outcome"] == "cleared")
+                Some(evs.iter().rev().find(|e| e.kind == "typing_end" && e.detail["outcome"] == "cleared" && e.detail["search"] != true)
                     .map(|e| e.id).ok_or("no sent message recorded in the last 7 days")?)
             } else {
                 a.before_event_id
             };
-            let events = match anchor {
-                Some(id) => s.events_before(id, minutes * 60.0),
-                None => s.events(lens_core::now() - minutes * 60.0, f64::MAX, 2000),
+            let at = a.at.as_deref().map(parse_local).transpose()?;
+            let events = match (anchor, at) {
+                (Some(id), _) => s.events_before(id, minutes * 60.0),
+                (None, Some(t)) => s.events(t - minutes * 60.0, t, 2000),
+                (None, None) => s.events(lens_core::now() - minutes * 60.0, f64::MAX, 2000),
             }.map_err(|e| e.to_string())?;
-            Ok(json!({ "anchor_event_id": anchor, "events": events.iter().map(event_json).collect::<Vec<_>>() }))
+            Ok(json!({ "anchor_event_id": anchor, "until": at.map(when), "events": events.iter().map(event_json).collect::<Vec<_>>() }))
         })())
     }
 
     #[tool(description = "Where the user's attention went over the last N hours: time per app and per site, top windows, \
-the longest uninterrupted focus, app switches, messages sent and fills. Use for 'what was I focused on', 'how did I \
+the longest uninterrupted focus, app switches, messages sent (with the list of them) and fills. Use for 'what was I focused on', 'how did I \
 spend the morning', or a status update.")]
     fn attention(&self, Parameters(a): Parameters<HoursArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("attention", t0, (|| {
             let hours = a.hours.unwrap_or(8.0).clamp(0.25, 7.0 * 24.0);
             let now = lens_core::now();
-            let events = store()?.events(now - hours * 3600.0, f64::MAX, 200_000).map_err(|e| e.to_string())?;
+            let s = store()?;
+            let events = s.events(now - hours * 3600.0, f64::MAX, 200_000).map_err(|e| e.to_string())?;
             let mut v = lens_core::attention::summarize(&events, now);
+            let edits = s.recent_edits(now - hours * 3600.0, 2000).map_err(|e| e.to_string())?;
+            v["sent_list"] = json!(edits.iter().filter(|e| !e.is_search && e.outcome == "cleared").take(60)
+                .map(|e| json!({ "edit_id": e.id, "time": when(e.updated_at), "app": e.app_name, "title": e.window_title,
+                    "text": clip(&e.after, 200) })).collect::<Vec<_>>());
             v["hours"] = json!(hours);
             v["from"] = json!(when(now - hours * 3600.0));
             Ok(v)
@@ -322,7 +412,8 @@ spend the morning', or a status update.")]
 
     #[tool(description = "Full verbatim text of snapshots by id (one id, or ids for several at once), with the focused \
 field (name, role, path). The only tool that returns untruncated window text: open it before quoting exact wording, \
-numbers, times or message bodies, and before concluding something is not there.")]
+numbers, times or message bodies, and before concluding something is not there. around='words' returns just the \
+lines near those words (good for long pages); edit_ids returns typing sessions in full with their status.")]
     fn get_snapshot(&self, Parameters(a): Parameters<SnapshotArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("get_snapshot", t0, (|| {
@@ -330,17 +421,38 @@ numbers, times or message bodies, and before concluding something is not there."
             let mut ids: Vec<i64> = a.ids.unwrap_or_default();
             ids.extend(a.id);
             ids.truncate(10);
-            if ids.is_empty() {
-                return Err("give id or ids".into());
+            let mut edit_ids = a.edit_ids.unwrap_or_default();
+            edit_ids.truncate(20);
+            if ids.is_empty() && edit_ids.is_empty() {
+                return Err("give id, ids or edit_ids".into());
             }
             let mut found = Vec::new();
             for id in ids {
                 match s.snapshot(id).map_err(|e| e.to_string())? {
-                    Some(x) => found.push(snapshot_json(&x, 20000)),
+                    Some(x) => {
+                        let mut v = snapshot_json(&x, 20000);
+                        if let Some(ex) = a.around.as_deref().and_then(|q| lens_core::visits::around(&x.text, q, 8)) {
+                            v["text"] = json!(clip(&ex, 20000));
+                            v["excerpt_around"] = json!(a.around);
+                        }
+                        found.push(v)
+                    }
                     None => found.push(json!({ "id": id, "error": "no such snapshot" })),
                 }
             }
-            Ok(json!({ "snapshots": found }))
+            let mut typed = Vec::new();
+            for id in edit_ids {
+                match s.edit(id).map_err(|e| e.to_string())? {
+                    Some(e) => {
+                        let mut v = typing_json(&e, 20000);
+                        v["before"] = json!(clip(&e.before, 4000));
+                        v["deleted"] = json!(e.deleted_fragments);
+                        typed.push(v)
+                    }
+                    None => typed.push(json!({ "edit_id": id, "error": "no such typing session" })),
+                }
+            }
+            Ok(json!({ "snapshots": found, "typing": typed }))
         })())
     }
 }
@@ -440,6 +552,7 @@ mod tests {
         assert_eq!(when(full), "2026-12-07 09:30:00");
         let today = parse_local("09:30").unwrap();
         assert_eq!(&when(today)[11..], "09:30:00");
-        assert!(parse_local("yesterday").is_err());
+        assert!(parse_local("tomorrow").is_err());
+        assert_eq!(&when(parse_local("yesterday").unwrap())[11..], "00:00:00");
     }
 }

@@ -93,3 +93,28 @@ fn head_tail_keeps_the_top_and_the_newest_end() {
     assert!(s.chars().count() <= 100 + 300 + 10);
     assert_eq!(lens_core::visits::head_tail("short", 100, 300), "short");
 }
+
+#[test]
+fn excerpts_keep_only_the_lines_around_the_words_asked_for() {
+    use lens_core::visits::around;
+    let text = (1..=40).map(|i| if i == 20 { "Budget for Norblina: 12k".to_string() } else { format!("line {i}") }).collect::<Vec<_>>().join("\n");
+    let ex = around(&text, "norblina budget", 2).unwrap();
+    assert_eq!(ex, "…\nline 18\nline 19\nBudget for Norblina: 12k\nline 21\nline 22\n…");
+    assert!(around(&text, "nowhere", 2).is_none());
+    // Any word of the query counts; close matches merge into one window.
+    let ex = around("a\nb\nfoo\nc\nbar\nd\ne\nf\ng", "foo bar", 1).unwrap();
+    assert_eq!(ex, "…\nb\nfoo\nc\nbar\nd\n…");
+    // Short and common words do not match everything; a phrase that occurs is matched whole.
+    let page = "go to the shop\nwe scored well\nback to work\nthe head-to-head result";
+    assert_eq!(around(page, "head-to-head", 0).unwrap(), "…\nthe head-to-head result");
+    assert_eq!(around(page, "what did the team score to", 0).unwrap(), "…\nwe scored well\n…");
+}
+
+#[test]
+fn new_lines_drop_what_the_previous_snapshot_already_showed() {
+    use lens_core::visits::new_lines;
+    let prev = "Inbox\nAnna: hi\nBob: see you";
+    let next = "Inbox\nAnna: hi\nBob: see you\nAnna: the room is booked";
+    assert_eq!(new_lines(prev, next), "Anna: the room is booked");
+    assert_eq!(new_lines(prev, prev), "");
+}
