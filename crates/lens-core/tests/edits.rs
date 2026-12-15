@@ -185,3 +185,12 @@ fn a_typed_space_is_content_not_an_empty_field() {
     t.change("f", "draft text", 1.0);
     assert_eq!(t.change("f", " ", 2.0).unwrap().outcome, Outcome::Open);
 }
+
+#[test]
+fn a_later_go_carries_on_an_earlier_one_when_it_adds_to_or_edits_it() {
+    use lens_core::edits::continues;
+    assert!(continues("Great, I booked", "Great, I booked a slot"));
+    assert!(continues("Hey Filip, about what you told me, features should ship first", "Hey Filip, about what you told me, features should really ship first"));
+    assert!(!continues("ok thanks", "ok thanks"), "the same short text twice is two messages");
+    assert!(!continues("see you at the venue tomorrow", "budget for the venue"));
+}

@@ -429,8 +429,8 @@ actually on screen; reading the session beats searching when you know the time a
         })())
     }
 
-    #[tool(description = "Search the user's own screen history in Lens (everything they saw or typed on their Mac, all history) for a topic, person, phrase, page or message. Narrow with app, since, until; sort='newest' for the latest mention. Snapshot hits give ids for get_snapshot \
-(use around= the same words); typing hits (kind edit) give the typed text and status (sent or not sent). Open get_snapshot before quoting.")]
+    #[tool(description = "Search the user's own screen history in Lens (everything they saw or typed on their Mac, all history) for a topic, person, phrase, page or message. Narrow with app, since, until; sort='newest' for the latest mention. The best snapshot hits include an excerpt (the lines around the \
+match); open get_snapshot (around= the same words) for more; typing hits (kind edit) give the typed text and status (sent or not sent). Open get_snapshot before quoting.")]
     fn search_memory(&self, Parameters(a): Parameters<SearchArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("search_memory", t0, (|| {
@@ -440,10 +440,19 @@ actually on screen; reading the session beats searching when you know the time a
                 until: a.until.as_deref().map(parse_end).transpose()?,
                 newest_first: a.sort.as_deref().is_some_and(|x| x.eq_ignore_ascii_case("newest")),
             };
-            let hits = store()?.search_with(&a.query, &f, a.limit.unwrap_or(10).clamp(1, 50)).map_err(|e| e.to_string())?;
-            Ok(json!(hits.iter().map(|h| {
+            let s = store()?;
+            let hits = s.search_with(&a.query, &f, a.limit.unwrap_or(10).clamp(1, 50)).map_err(|e| e.to_string())?;
+            let mut chrome = std::collections::HashMap::new();
+            Ok(json!(hits.iter().enumerate().map(|(i, h)| {
                 let mut v = json!({ "kind": h.kind, "id": h.id, "app": h.app_name, "title": h.window_title,
                     "url": h.url, "first_seen": when(h.first_seen), "last_seen": when(h.last_seen), "snippet": h.snippet });
+                // The lines around the match for the best hits, so the first call already shows the evidence.
+                if i < 6 && h.outcome.is_none()
+                    && let Ok(Some(x)) = s.snapshot(h.id)
+                    && let Some(ex) = lens_core::visits::around(&clean_text(&s, &mut chrome, &x.app_name, &x.text), &a.query, 3)
+                {
+                    v["excerpt"] = json!(clip(&ex, 900));
+                }
                 if let Some(o) = &h.outcome {
                     v["edit_id"] = json!(h.id);
                     v["status"] = json!(status(o));

@@ -50,6 +50,48 @@ pub fn status(outcome: &str) -> &'static str {
     }
 }
 
+/// Lowercase words joined by single spaces: compares typed text with what a window shows.
+pub fn words(s: &str) -> String {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a later go at a message in the same field carries on an earlier one: it contains it, or
+/// it starts with the same eight words (the earlier text edited, not just added to).
+pub fn continues(earlier: &str, later: &str) -> bool {
+    let (a, b) = (words(earlier), words(later));
+    if b.len() > a.len() && b.contains(&a) {
+        return true;
+    }
+    let head = |s: &str| s.split(' ').take(8).collect::<Vec<_>>().join(" ");
+    a.split(' ').count() >= 8 && head(&a) == head(&b)
+}
+
+/// A line a mail app shows right after sending ("Message sent" in Gmail), in English or Polish.
+pub fn is_sent_notice(line: &str) -> bool {
+    matches!(line.trim().trim_end_matches('.').to_lowercase().as_str(),
+             "message sent" | "wiadomość wysłana" | "wiadomość została wysłana")
+}
+
+/// Gmail in a browser, by window title or URL.
+pub fn is_gmail(title: &str, url: Option<&str>) -> bool {
+    title.ends_with("- Gmail") || url.is_some_and(|u| u.contains("mail.google.com"))
+}
+
+/// Whether a Gmail window text shows `typed` as a sent message: Gmail puts "Show details" right
+/// above the body of each message in a thread, which a draft in the reply box never has.
+pub fn gmail_thread_shows(window_text: &str, typed: &str) -> bool {
+    let typed = words(typed);
+    let head: Vec<&str> = typed.split(' ').take(8).collect();
+    if head.len() < 3 {
+        return false;
+    }
+    let head = head.join(" ");
+    window_text.match_indices("Show details\n").any(|(i, m)| {
+        let body: String = window_text[i + m.len()..].chars().take(600).collect();
+        words(&body).starts_with(&head)
+    })
+}
+
 /// A field key ("bundle|title|path|name") that belongs to a search or address box, not a message.
 pub fn is_search_field(field_key: &str) -> bool {
     let mut parts = field_key.split('|');

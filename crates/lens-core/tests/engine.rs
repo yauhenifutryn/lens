@@ -468,3 +468,74 @@ fn a_one_time_code_is_kept_out_of_typing_and_window_text() {
     assert!(e.store().search("81026622", 10).unwrap().is_empty(), "the code is not in the window text");
     assert_eq!(e.store().search("przelew", 10).unwrap().len(), 1, "the rest of the page is");
 }
+
+fn gmail_window(lines: &[&str]) -> WindowRead {
+    window("Inbox (12) - me@gmail.com - Gmail", Some("https://mail.google.com/mail/u/0/#inbox"), lines)
+}
+
+#[test]
+fn a_new_email_counts_as_sent_when_gmail_says_message_sent() {
+    let (_d, r, mut e) = setup();
+    let body = FocusInfo { role: "AXTextArea".into(), subrole: None, name: Some("Message Body".into()), path: "AXWebArea > AXGroup > AXTextArea".into() };
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(gmail_window(&["Inbox", "New Message"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 100.0), 100.0);
+    e.tick(100.2);
+    r.0.borrow_mut().field = Some(FieldRead { focus: body.clone(), value: "".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 1, 101.0), 101.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "Hi Anna, the contract is attached, see you Monday".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 1, 105.0), 105.0);
+    // Send: the compose window closes and the inbox shows the notice.
+    r.0.borrow_mut().field = Some(FieldRead { focus: FocusInfo { role: "AXTextField".into(), subrole: None, name: Some("Search mail".into()), path: "AXWebArea > AXTextField".into() }, value: "".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 1, 107.0), 107.0);
+    r.0.borrow_mut().window = Some(gmail_window(&["Inbox", "Message sent", "Undo", "View message"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 108.0), 108.0);
+    e.tick(108.2);
+    let edits = e.store().recent_edits(0.0, 10).unwrap();
+    assert_eq!(edits.iter().find(|x| x.after.starts_with("Hi Anna")).unwrap().outcome, "cleared");
+}
+
+#[test]
+fn a_message_sent_notice_does_not_send_a_draft_in_another_app() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(chatgpt());
+    r.0.borrow_mut().window = Some(chat(&["What can I help with?"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 100.0), 100.0);
+    e.tick(100.2);
+    type_into(&mut e, &r, composer(), &[(111.0, "draft about the venue budget")]);
+    r.0.borrow_mut().field = Some(FieldRead { focus: new_chat_composer(), value: "\n".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, 113.0), 113.0);
+    // A chat that merely contains the words "Message sent" on a line of its own.
+    r.0.borrow_mut().window = Some(chat(&["What can I help with?", "Message sent"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 115.0), 115.0);
+    e.tick(115.2);
+    assert_ne!(e.store().recent_edits(0.0, 10).unwrap()[0].outcome, "cleared");
+}
+
+#[test]
+fn the_same_sent_text_read_again_in_another_field_is_not_a_second_send() {
+    let (_d, r, mut e) = setup();
+    let meet = FocusInfo { role: "AXTextArea".into(), subrole: None, name: Some("Send a message".into()), path: "AXWebArea > AXGroup > AXTextArea".into() };
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(window("Meet - Board", Some("https://meet.google.com/abc"), &["Board"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 100.0), 100.0);
+    e.tick(100.2);
+    r.0.borrow_mut().field = Some(FieldRead { focus: meet.clone(), value: "".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 1, 101.0), 101.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "Stanislaw, websites fix".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 1, 103.0), 103.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 1, 104.0), 104.0);
+    // Another tab's title now, but the same box still read with the old text, then empty.
+    r.0.borrow_mut().window = Some(window("Board Meeting - Claude", Some("https://claude.ai/chat/1"), &["Board"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 110.0), 110.0);
+    e.tick(110.2);
+    r.0.borrow_mut().field = Some(FieldRead { focus: meet, value: "Stanislaw, websites fix".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 1, 111.0), 111.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 1, 112.0), 112.0);
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 150.0), 150.0);
+    e.tick(150.2);
+    let sent: Vec<String> = e.store().recent_edits(0.0, 10).unwrap().into_iter().filter(|x| x.outcome == "cleared").map(|x| x.window_title).collect();
+    assert_eq!(sent, vec!["Meet - Board".to_string()], "one send, in the window it was typed in");
+}

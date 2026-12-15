@@ -353,6 +353,8 @@ impl Store {
                    WHERE kind='typing_end' AND edit_id IS NOT NULL AND json_extract(detail, '$.outcome')='cleared';
                  INSERT INTO meta(key, value) VALUES('repair_sent_chars_v1', '1') ON CONFLICT(key) DO UPDATE SET value=excluded.value;")?;
         }
+        self.repair_gmail_sends()?;
+        self.repair_duplicate_sends()?;
         const KEY: &str = "repair_newline_sends_v1";
         let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
         if done.is_some() {
@@ -392,6 +394,105 @@ impl Store {
         }
         tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                    params![KEY, fixed.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One-time repair (2026-12-16): Gmail closes the reply box on send instead of emptying it, so
+    /// sends there were filed as drafts. One whose text then shows in the thread as a message (under
+    /// "Show details") within 15 minutes was sent; an earlier go at the same text is not a send.
+    fn repair_gmail_sends(&self) -> Result<()> {
+        const KEY: &str = "repair_gmail_sends_v1";
+        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT e.id, e.field_key, e.after_text, e.started_at, e.updated_at, s.bundle_id FROM edits e JOIN surfaces s ON s.id=e.surface_id
+             WHERE e.outcome IN ('idle','blurred') AND (s.window_title LIKE '%- Gmail' OR s.url LIKE '%mail.google.com%')
+               AND e.field_key LIKE '%|Message Body' ORDER BY e.started_at",
+        )?;
+        let rows: Vec<(i64, String, String, f64, f64, String)> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<_>>()?;
+        drop(st);
+        let mut snaps = self.conn.prepare(
+            "SELECT n.text FROM snapshots n JOIN surfaces s ON s.id=n.surface_id
+             WHERE s.bundle_id=?1 AND n.last_seen_at >= ?2 AND n.first_seen_at <= ?2 + 900",
+        )?;
+        let mut sent: Vec<usize> = Vec::new();
+        for (i, (_, _, text, _, updated, bundle)) in rows.iter().enumerate() {
+            let texts: Vec<String> = snaps.query_map(params![bundle, updated], |r| r.get(0))?.collect::<Result<_>>()?;
+            if texts.iter().any(|t| crate::edits::gmail_thread_shows(t, text)) {
+                sent.push(i);
+            }
+        }
+        drop(snaps);
+        let tx = self.conn.unchecked_transaction()?;
+        let mut fixed = 0;
+        for &i in &sent {
+            let (id, key, text, started, _, _) = &rows[i];
+            let carried_on = rows.iter().any(|(_, k, t, s, _, _)| k == key && s > started && *s - *started <= 900.0
+                && crate::edits::continues(text, t));
+            if carried_on {
+                continue;
+            }
+            tx.execute("UPDATE edits SET outcome='cleared' WHERE id=?1", [id])?;
+            tx.execute(MARK_SENT, [id])?;
+            fixed += 1;
+        }
+        tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   params![KEY, fixed.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether this exact text was sent in this app since `since` by another typing session.
+    pub fn sent_recently(&self, bundle_id: &str, text: &str, since: f64, not_session: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM edits e JOIN surfaces s ON s.id=e.surface_id
+             WHERE e.outcome='cleared' AND s.bundle_id=?1 AND e.after_text=?2 AND e.updated_at >= ?3 AND e.session_id <> ?4",
+            params![bundle_id, text, since, not_session], |r| r.get::<_, i64>(0))? > 0)
+    }
+
+    /// Removes a typing session that was a misread (and its events): it never happened.
+    pub fn drop_edit(&self, session_id: &str) -> Result<()> {
+        let id: Option<i64> = self.conn.query_row("SELECT id FROM edits WHERE session_id=?1", [session_id], |r| r.get(0)).optional()?;
+        if let Some(id) = id {
+            Self::drop_edit_id(&self.conn, id)?;
+        }
+        Ok(())
+    }
+
+    fn drop_edit_id(conn: &Connection, id: i64) -> Result<()> {
+        conn.execute("DELETE FROM events WHERE edit_id=?1", [id])?;
+        conn.execute("DELETE FROM edits_fts WHERE rowid=?1", [id])?;
+        conn.execute("DELETE FROM edits WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    /// One-time repair (2026-12-16): a box read again with text already sent from it (another tab's
+    /// title, so another field key) was stored as a second send with no typing of its own.
+    fn repair_duplicate_sends(&self) -> Result<()> {
+        const KEY: &str = "repair_duplicate_sends_v1";
+        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT e.id FROM edits e JOIN surfaces s ON s.id=e.surface_id
+             WHERE e.outcome='cleared' AND e.before_text=e.after_text AND e.edit_count <= 1 AND EXISTS (
+               SELECT 1 FROM edits e2 JOIN surfaces s2 ON s2.id=e2.surface_id WHERE e2.outcome='cleared'
+                 AND s2.bundle_id=s.bundle_id AND e2.after_text=e.after_text AND e2.id <> e.id
+                 AND e2.updated_at BETWEEN e.updated_at - 600 AND e.updated_at)",
+        )?;
+        let ids: Vec<i64> = st.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
+        drop(st);
+        let tx = self.conn.unchecked_transaction()?;
+        for &id in &ids {
+            Self::drop_edit_id(&tx, id)?;
+        }
+        tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   params![KEY, ids.len().to_string()])?;
         tx.commit()?;
         Ok(())
     }

@@ -351,3 +351,54 @@ fn typing_is_listed_by_time_and_app_and_search_boxes_are_recognised() {
     let sent: Vec<String> = s.sent_messages(0.0, 10).unwrap().into_iter().map(|m| m.text).collect();
     assert_eq!(sent, vec!["please fix the build".to_string()], "an address bar entry is not a sent message");
 }
+
+#[test]
+fn gmail_replies_that_show_up_in_the_thread_are_repaired_to_sent_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lens.db");
+    let gmail = SurfaceInfo { bundle_id: "com.apple.Safari".into(), app_name: "Safari".into(),
+        window_title: "Re: venue - me@gmail.com - Gmail".into(), url: Some("https://mail.google.com/mail/u/0/#inbox/abc".into()),
+        is_browser: true, is_private_window: false };
+    let key = "com.apple.Safari|Re: venue - me@gmail.com - Gmail|AXWebArea > AXGroup > AXTextArea|Message Body";
+    {
+        let mut s = Store::open(&path).unwrap();
+        // Typed in two goes, then sent; and an unsent reply in another thread.
+        s.record_edit(&session("p", key, "Great, I booked the room", &[], Outcome::Blurred, 100.0), &gmail, Some("AXTextArea")).unwrap();
+        s.record_edit(&session("f", key, "Great, I booked the room for the 23rd.\n\nThanks,\nJenya", &[], Outcome::Idle, 160.0), &gmail, Some("AXTextArea")).unwrap();
+        let other = "com.apple.Safari|Budget - me@gmail.com - Gmail|AXWebArea > AXGroup > AXTextArea|Message Body";
+        s.record_edit(&session("u", other, "Let me think about the budget first", &[], Outcome::Idle, 400.0), &gmail, Some("AXTextArea")).unwrap();
+        s.record_snapshot(&input_on("Re: venue\nAnna\nto me\nShow details\nGreat, I booked the room for the 23rd.\nThanks,\nJenya\nReply", gmail.clone(), ""), 170.0).unwrap();
+        s.record_snapshot(&input_on("Budget\nAnna\nShow details\nWhat budget do we have?\nLet me think about the budget first", gmail.clone(), ""), 410.0).unwrap();
+    }
+    rusqlite::Connection::open(&path).unwrap().execute("DELETE FROM meta WHERE key='repair_gmail_sends_v1'", []).unwrap();
+    let s = Store::open(&path).unwrap();
+    let edits = s.recent_edits(0.0, 10).unwrap();
+    let by = |t: f64| edits.iter().find(|e| e.updated_at == t).unwrap().outcome.clone();
+    assert_eq!(by(160.0), "cleared", "the reply shows in the thread under Show details");
+    assert_eq!(by(100.0), "blurred", "the first go is part of the same message");
+    assert_eq!(by(400.0), "idle", "text under someone else's message is the draft box, not a sent message");
+}
+
+#[test]
+fn a_send_read_twice_is_repaired_to_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lens.db");
+    let key = "com.anthropic.claudefordesktop|Claude|AXWindow > AXTextArea|Prompt";
+    let key2 = "com.anthropic.claudefordesktop|Claude chat|AXWindow > AXTextArea|Prompt";
+    {
+        let mut s = Store::open(&path).unwrap();
+        s.record_edit(&session("a", key, "and get the tale of it", &[], Outcome::Cleared, 100.0), &claude(), Some("AXTextArea")).unwrap();
+        let mut dup = session("b", key2, "and get the tale of it", &[], Outcome::Cleared, 160.0);
+        dup.before = dup.after.clone();
+        dup.edit_count = 1;
+        dup.started_at = 160.0;
+        s.record_edit(&dup, &claude(), Some("AXTextArea")).unwrap();
+        // Same text sent again much later, typed anew: a real second send.
+        s.record_edit(&session("c", key, "and get the tale of it", &[], Outcome::Cleared, 5000.0), &claude(), Some("AXTextArea")).unwrap();
+    }
+    rusqlite::Connection::open(&path).unwrap().execute("DELETE FROM meta WHERE key='repair_duplicate_sends_v1'", []).unwrap();
+    let s = Store::open(&path).unwrap();
+    let times: Vec<f64> = s.recent_edits(0.0, 10).unwrap().into_iter().map(|e| e.updated_at).collect();
+    assert_eq!(times, vec![5000.0, 100.0]);
+    assert_eq!(s.search("tale", 10).unwrap().len(), 2);
+}

@@ -41,9 +41,7 @@ struct SessionMeta {
 const SEEN_SENT_WINDOW: f64 = 180.0;
 
 /// Lowercase words only, for comparing typed text with what a window shows.
-fn words(s: &str) -> String {
-    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
-}
+use crate::edits::words;
 
 pub type Logger = Box<dyn FnMut(&str)>;
 
@@ -62,6 +60,9 @@ pub struct Engine<R: Reader> {
     shown: HashMap<String, (f64, String)>,
     /// Sessions that ended without a visible clear, waiting to be seen in the conversation.
     unconfirmed: Vec<(EditSession, SessionMeta)>,
+    /// Per app: whether the last read showed a "Message sent" line, and when one last appeared.
+    notice_shown: HashMap<String, bool>,
+    notice_at: HashMap<String, f64>,
     debouncer: Debouncer,
     last_capture_at: f64,
     last_bundle: Option<String>,
@@ -91,6 +92,8 @@ impl<R: Reader> Engine<R> {
             edits: EditTracker::new(config.capture.edit_idle_gap),
             shown: HashMap::new(),
             unconfirmed: Vec::new(),
+            notice_shown: HashMap::new(),
+            notice_at: HashMap::new(),
             settings: config.capture,
             debouncer: Debouncer::new(),
             last_capture_at: f64::NEG_INFINITY,
@@ -348,6 +351,12 @@ impl<R: Reader> Engine<R> {
         self.paused_reason = None;
         self.surface_by_pid.insert(app.pid, (r.surface_id, surface.clone()));
         self.shown.insert(app.bundle_id.clone(), (now, words(&read.lines_static.join("\n"))));
+        let notice = read.lines_static.iter().any(|l| crate::edits::is_sent_notice(l));
+        if notice && !self.notice_shown.insert(app.bundle_id.clone(), notice).unwrap_or(false) {
+            self.notice_at.insert(app.bundle_id.clone(), now);
+        } else if !notice {
+            self.notice_shown.insert(app.bundle_id.clone(), false);
+        }
         self.confirm_seen_sends(&app.bundle_id, now);
 
         if self.current.as_ref().map(|c| c.surface_id) != Some(r.surface_id) {
@@ -519,6 +528,17 @@ impl<R: Reader> Engine<R> {
     /// Stores the final state of sessions the tracker closed and logs `typing_end`.
     fn drain_edits(&mut self) {
         for s in self.edits.drain_closed() {
+            // A box read again with text it already sent (from another tab's title, so another field
+            // key) empties in one step with no typing of its own: a misread, not a second send.
+            if s.outcome == crate::edits::Outcome::Cleared && s.before == s.after && s.edit_count <= 1
+                && let Some(meta) = self.sessions.get(&s.id)
+                && self.store.sent_recently(&meta.surface.bundle_id, &s.after, s.updated_at - 600.0, &s.id).unwrap_or(false)
+            {
+                let _ = self.store.drop_edit(&s.id);
+                self.sessions.remove(&s.id);
+                self.count("typing duplicate send dropped");
+                continue;
+            }
             let Some(edit_id) = self.store_edit(&s) else { continue };
             let Some(meta) = self.sessions.remove(&s.id) else { continue };
             let app = AppInfo { pid: 0, bundle_id: meta.surface.bundle_id.clone(), name: meta.surface.app_name.clone() };
@@ -545,20 +565,25 @@ impl<R: Reader> Engine<R> {
     /// the typing stopped count, for up to SEEN_SENT_WINDOW.
     fn confirm_seen_sends(&mut self, bundle: &str, now: f64) {
         let Some((at, shown)) = self.shown.get(bundle).cloned() else { return };
+        let notice_at = self.notice_at.get(bundle).copied();
         let pending = std::mem::take(&mut self.unconfirmed);
         // A message typed in several goes (the user left the box and came back) is one message: an
         // earlier go whose text a later go in the same field carries on is never a send of its own.
-        let later: Vec<(String, f64, String)> = pending.iter().map(|(s, _)| (s.field_key.clone(), s.started_at, words(&s.after))).collect();
+        let later: Vec<(String, f64, String)> = pending.iter().map(|(s, _)| (s.field_key.clone(), s.started_at, s.after.clone())).collect();
         for (mut s, meta) in pending {
             if now - s.updated_at > SEEN_SENT_WINDOW {
                 continue;
             }
-            let own = words(&s.after);
-            if later.iter().any(|(k, t, w)| *k == s.field_key && *t > s.started_at && w.len() > own.len() && w.contains(&own)) {
+            if later.iter().any(|(k, t, after)| *k == s.field_key && *t > s.started_at && crate::edits::continues(&s.after, after)) {
                 continue;
             }
             let text = words(&s.after);
             let seen = meta.surface.bundle_id == bundle && at >= s.updated_at && shown.contains(&text) && !meta.shown_at_start.contains(&text);
+            // Gmail closes a new email's window on send and says "Message sent" instead.
+            let noticed = meta.surface.bundle_id == bundle
+                && crate::edits::is_gmail(&meta.surface.window_title, meta.surface.url.as_deref())
+                && notice_at.is_some_and(|t| t >= s.updated_at && t - s.updated_at <= 60.0);
+            let seen = seen || noticed;
             if !seen {
                 self.unconfirmed.push((s, meta));
                 continue;
