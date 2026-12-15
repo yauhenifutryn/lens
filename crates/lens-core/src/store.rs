@@ -640,14 +640,21 @@ impl Store {
     }
 
     /// Messages the user sent since `since` (typing sessions that ended with the field cleared),
-    /// newest first: (app, window title, when, text).
-    pub fn sent_messages(&self, since: f64, limit: i64) -> Result<Vec<(String, String, f64, String)>> {
+    /// newest first. The title is the window's when typed: it comes from the
+    /// field key, saved at typing time: a surface's own title is overwritten by later visits, and
+    /// apps whose URL is the same for every chat (ChatGPT) share one surface.
+    pub fn sent_messages(&self, since: f64, limit: i64) -> Result<Vec<crate::fill::SentMessage>> {
         let mut st = self.conn.prepare(
-            "SELECT s.app_name, s.window_title, e.updated_at, e.after_text
+            "SELECT s.app_name, s.window_title, e.field_key, s.url, e.updated_at, e.after_text
              FROM edits e JOIN surfaces s ON s.id=e.surface_id
              WHERE e.outcome='cleared' AND e.updated_at >= ?1 ORDER BY e.updated_at DESC LIMIT ?2",
         )?;
-        st.query_map(params![since, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect()
+        st.query_map(params![since, limit], |r| {
+            let surface_title: String = r.get(1)?;
+            let key: String = r.get(2)?;
+            let title = key.split('|').nth(1).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or(surface_title);
+            Ok(crate::fill::SentMessage { app: r.get(0)?, title, url: r.get(3)?, at: r.get(4)?, text: r.get(5)? })
+        })?.collect()
     }
 
     /// Events with `since <= at <= until`, in the order they happened.

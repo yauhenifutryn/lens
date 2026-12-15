@@ -80,3 +80,108 @@ fn change_without_prior_focus_uses_value_as_baseline() {
     assert!(t.change("f", "existing text", 0.0).is_none());
     assert_eq!(t.change("f", "existing text!", 1.0).unwrap().before, "existing text");
 }
+
+// Claude and ChatGPT for Mac are Electron apps with a rich-text composer. Its Accessibility value
+// when empty is "\n", never "": recorded sessions go "\n" -> text -> "\n" on every send.
+
+#[test]
+fn a_rich_text_composer_that_empties_to_a_newline_is_sent() {
+    let mut t = EditTracker::new(30.0);
+    t.focus("claude/prompt", "\n", 0.0);
+    t.change("claude/prompt", "w", 1.0);
+    t.change("claude/prompt", "whats going", 2.0);
+    t.change("claude/prompt", "whats going pelase fix", 3.0);
+    let s = t.change("claude/prompt", "\n", 4.0).unwrap();
+    assert_eq!((s.outcome, s.before.as_str(), s.after.as_str()), (Outcome::Cleared, "", "whats going pelase fix"));
+    assert!(s.deleted_fragments.is_empty(), "the empty composer's newline is not deleted text: {:?}", s.deleted_fragments);
+    assert!(t.current("claude/prompt").is_none());
+}
+
+#[test]
+fn dictated_text_pasted_in_one_step_then_sent() {
+    let mut t = EditTracker::new(30.0);
+    t.focus("claude/prompt", "\n", 0.0);
+    t.change("claude/prompt", "Picture number 5 is fine, I think. ", 1.0);
+    let s = t.change("claude/prompt", "\n", 9.0).unwrap();
+    assert_eq!((s.outcome, s.after.as_str(), s.edit_count), (Outcome::Cleared, "Picture number 5 is fine, I think. ", 2));
+}
+
+#[test]
+fn two_quick_sends_are_two_sessions() {
+    let mut t = EditTracker::new(30.0);
+    t.focus("claude/prompt", "\n", 0.0);
+    for (at, v) in [(1.0, "/goal clear"), (2.0, "\n"), (8.0, "now tis"), (9.0, "now tis goo"), (10.0, "\n")] {
+        t.change("claude/prompt", v, at);
+    }
+    let sent: Vec<_> = t.drain_closed().into_iter().map(|s| (s.outcome, s.after)).collect();
+    assert_eq!(sent, vec![(Outcome::Cleared, "/goal clear".to_string()), (Outcome::Cleared, "now tis goo".to_string())]);
+}
+
+#[test]
+fn a_multi_line_message_is_sent_whole() {
+    let mut t = EditTracker::new(30.0);
+    t.focus("claude/prompt", "\n", 0.0);
+    t.change("claude/prompt", "Two things:\n\u{2022} logo\n\u{2022} footer\n", 1.0);
+    let s = t.change("claude/prompt", "\n", 2.0).unwrap();
+    assert_eq!((s.outcome, s.after.as_str()), (Outcome::Cleared, "Two things:\n\u{2022} logo\n\u{2022} footer\n"));
+}
+
+#[test]
+fn a_draft_sent_after_the_session_went_idle_is_still_sent() {
+    // ChatGPT 650: "okay draft same email for them " was left for six minutes, finished, then sent.
+    let mut t = EditTracker::new(30.0);
+    t.focus("chatgpt/prompt", "\n", 0.0);
+    t.change("chatgpt/prompt", "okay draft same email for them ", 1.0);
+    t.expire_idle(60.0);
+    let s = t.change("chatgpt/prompt", "\n", 360.0).unwrap();
+    assert_eq!((s.outcome, s.after.as_str()), (Outcome::Cleared, "okay draft same email for them "));
+}
+
+#[test]
+fn backspacing_to_an_empty_field_is_not_a_send() {
+    for empty in ["", "\n"] {
+        let mut t = EditTracker::new(30.0);
+        t.focus("f", empty, 0.0);
+        t.change("f", "hello", 1.0);
+        for (i, v) in ["hell", "hel", "he", "h", empty].into_iter().enumerate() {
+            t.change("f", v, 2.0 + i as f64 * 0.1);
+        }
+        let s = t.current("f").expect("still being edited");
+        assert_eq!((s.outcome, s.after.as_str()), (Outcome::Open, ""));
+        assert_eq!(s.deleted_fragments, vec!["hello".to_string()]);
+    }
+}
+
+#[test]
+fn held_or_word_backspace_to_empty_is_not_a_send() {
+    // Option+Backspace removes a word at a time, and a held Backspace can be read several
+    // characters apart, so the last step of a deletion can take more than one character.
+    for empty in ["", "\n"] {
+        let mut t = EditTracker::new(30.0);
+        t.focus("f", empty, 0.0);
+        for (i, v) in ["never mind this", "never mind ", "never ", empty].into_iter().enumerate() {
+            t.change("f", v, 1.0 + i as f64 * 0.3);
+        }
+        let s = t.current("f").expect("still being edited");
+        assert_eq!(s.outcome, Outcome::Open);
+        assert_eq!(s.deleted_fragments, vec!["never mind this".to_string()]);
+    }
+}
+
+#[test]
+fn fixing_a_typo_right_before_sending_still_counts_as_sent() {
+    let mut t = EditTracker::new(30.0);
+    t.focus("f", "\n", 0.0);
+    t.change("f", "see you mondayy", 1.0);
+    t.change("f", "see you monday", 1.5);
+    let s = t.change("f", "\n", 2.0).unwrap();
+    assert_eq!((s.outcome, s.after.as_str()), (Outcome::Cleared, "see you monday"));
+}
+
+#[test]
+fn a_typed_space_is_content_not_an_empty_field() {
+    let mut t = EditTracker::new(30.0);
+    t.focus("f", "\n", 0.0);
+    t.change("f", "draft text", 1.0);
+    assert_eq!(t.change("f", " ", 2.0).unwrap().outcome, Outcome::Open);
+}

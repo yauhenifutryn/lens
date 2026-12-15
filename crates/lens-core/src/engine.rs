@@ -28,10 +28,21 @@ struct Current {
 }
 
 /// What we remember about a stored typing session.
+#[derive(Clone)]
 struct SessionMeta {
     surface: SurfaceInfo,
     surface_id: i64,
     role: String,
+    /// The app's conversation text (outside editable fields) when typing began, normalized.
+    shown_at_start: String,
+}
+
+/// How long after typing stops a message may still show up in the conversation as sent.
+const SEEN_SENT_WINDOW: f64 = 180.0;
+
+/// Lowercase words only, for comparing typed text with what a window shows.
+fn words(s: &str) -> String {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 pub type Logger = Box<dyn FnMut(&str)>;
@@ -47,6 +58,10 @@ pub struct Engine<R: Reader> {
     redactor: Redactor,
     settings: CaptureSettings,
     edits: EditTracker,
+    /// Per app: when its window was last read and the text it showed outside editable fields.
+    shown: HashMap<String, (f64, String)>,
+    /// Sessions that ended without a visible clear, waiting to be seen in the conversation.
+    unconfirmed: Vec<(EditSession, SessionMeta)>,
     debouncer: Debouncer,
     last_capture_at: f64,
     last_bundle: Option<String>,
@@ -74,6 +89,8 @@ impl<R: Reader> Engine<R> {
             filter: PrivacyFilter::new(config.privacy),
             redactor: Redactor::new(),
             edits: EditTracker::new(config.capture.edit_idle_gap),
+            shown: HashMap::new(),
+            unconfirmed: Vec::new(),
             settings: config.capture,
             debouncer: Debouncer::new(),
             last_capture_at: f64::NEG_INFINITY,
@@ -328,6 +345,8 @@ impl<R: Reader> Engine<R> {
         };
         self.paused_reason = None;
         self.surface_by_pid.insert(app.pid, (r.surface_id, surface.clone()));
+        self.shown.insert(app.bundle_id.clone(), (now, words(&read.lines_static.join("\n"))));
+        self.confirm_seen_sends(&app.bundle_id, now);
 
         if self.current.as_ref().map(|c| c.surface_id) != Some(r.surface_id) {
             self.close_current(trigger_at);
@@ -463,7 +482,11 @@ impl<R: Reader> Engine<R> {
                   focus: &FocusInfo, now: f64) {
         let Some(session) = self.edits.change(key, value, now) else { return };
         let is_new = !self.sessions.contains_key(&session.id);
-        self.sessions.insert(session.id.clone(), SessionMeta { surface: surface.clone(), surface_id, role: focus.role.clone() });
+        let shown_at_start = match self.sessions.get(&session.id) {
+            Some(m) => m.shown_at_start.clone(),
+            None => self.shown.get(&surface.bundle_id).map(|(_, t)| t.clone()).unwrap_or_default(),
+        };
+        self.sessions.insert(session.id.clone(), SessionMeta { surface: surface.clone(), surface_id, role: focus.role.clone(), shown_at_start });
         if let Some(edit_id) = self.store_edit(&session)
             && is_new {
                 self.event(session.started_at, "typing_start", Some(app), Some(surface_id), None, Some(edit_id),
@@ -472,7 +495,11 @@ impl<R: Reader> Engine<R> {
     }
 
     fn store_edit(&mut self, s: &EditSession) -> Option<i64> {
-        let meta = self.sessions.get(&s.id)?;
+        let meta = self.sessions.get(&s.id)?.clone();
+        self.store_edit_with(s, &meta)
+    }
+
+    fn store_edit_with(&mut self, s: &EditSession, meta: &SessionMeta) -> Option<i64> {
         let (surface, role) = (meta.surface.clone(), meta.role.clone());
         let mut safe = s.clone();
         safe.before = self.redact(&s.before).0;
@@ -498,6 +525,40 @@ impl<R: Reader> Engine<R> {
             self.count(&format!("typing {}", s.outcome.as_str()));
             if self.last_focus_key.as_deref() == Some(s.field_key.as_str()) && s.outcome != crate::edits::Outcome::Cleared {
                 self.last_focus_key = None;
+            }
+            // No clear was seen (a replaced composer, a missed read): it may still show up as sent.
+            if s.outcome != crate::edits::Outcome::Cleared && words(&s.after).split(' ').count() >= 3 {
+                let bundle = meta.surface.bundle_id.clone();
+                self.unconfirmed.push((s, meta));
+                if let Some(&(at, _)) = self.shown.get(&bundle) {
+                    self.confirm_seen_sends(&bundle, at);
+                }
+            }
+        }
+    }
+
+    /// Typing that now shows up in the app's conversation (outside any editable field) was sent,
+    /// unless the same text was already shown when typing began (a quote). Only reads taken after
+    /// the typing stopped count, for up to SEEN_SENT_WINDOW.
+    fn confirm_seen_sends(&mut self, bundle: &str, now: f64) {
+        let Some((at, shown)) = self.shown.get(bundle).cloned() else { return };
+        let pending = std::mem::take(&mut self.unconfirmed);
+        for (mut s, meta) in pending {
+            if now - s.updated_at > SEEN_SENT_WINDOW {
+                continue;
+            }
+            let text = words(&s.after);
+            let seen = meta.surface.bundle_id == bundle && at >= s.updated_at && shown.contains(&text) && !meta.shown_at_start.contains(&text);
+            if !seen {
+                self.unconfirmed.push((s, meta));
+                continue;
+            }
+            s.outcome = crate::edits::Outcome::Cleared;
+            if let Some(edit_id) = self.store_edit_with(&s, &meta) {
+                let app = AppInfo { pid: 0, bundle_id: meta.surface.bundle_id.clone(), name: meta.surface.app_name.clone() };
+                self.event(now, "typing_sent_seen", Some(&app), Some(meta.surface_id), None, Some(edit_id),
+                           json!({ "chars": s.after.chars().count() }));
+                self.count("typing sent (seen in conversation)");
             }
         }
     }

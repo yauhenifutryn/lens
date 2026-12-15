@@ -33,6 +33,13 @@ pub fn hunk(old: &str, new: &str) -> Option<Hunk> {
     })
 }
 
+/// The field's content, with an empty rich-text composer read as empty. Claude and ChatGPT for Mac
+/// (Electron) report "\n" for a composer with nothing in it, WebKit and native fields report "".
+/// Spaces are content: the person typed them.
+fn content(value: &str) -> &str {
+    if value.chars().all(|c| matches!(c, '\n' | '\r' | '\u{200b}' | '\u{feff}')) { "" } else { value }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Open,
@@ -92,12 +99,13 @@ impl EditTracker {
         if self.open.get(field_key).is_some_and(|s| now - s.updated_at > self.idle_gap) {
             self.close(field_key, Outcome::Idle);
         }
-        self.baselines.insert(field_key.to_string(), value.to_string());
+        self.baselines.insert(field_key.to_string(), content(value).to_string());
     }
 
     /// The field's value changed. Returns the updated session, or None when there is nothing
     /// to record (first time the field is seen, or no actual change).
     pub fn change(&mut self, field_key: &str, value: &str, now: f64) -> Option<EditSession> {
+        let value = content(value);
         let Some(prev) = self.baselines.get(field_key).cloned() else {
             self.baselines.insert(field_key.to_string(), value.to_string());
             return None;
@@ -123,7 +131,7 @@ impl EditTracker {
         s.edit_count += 1;
 
         // Emptied in one step: keep the text that was there and close the session.
-        if value.is_empty() && prev.chars().count() >= 2 && h.location == 0 && h.deleted == prev {
+        if value.is_empty() && prev.chars().count() >= 2 && !self.ends_deletion_run(field_key, &prev) {
             s.outcome = Outcome::Cleared;
             self.last_deletion.remove(field_key);
             self.closed.push(s.clone());
@@ -152,6 +160,13 @@ impl EditTracker {
         s.after = value.to_string();
         self.open.insert(field_key.to_string(), s.clone());
         Some(s)
+    }
+
+    /// True when emptying `prev` is the last step of deleting backwards (Option+Backspace, or a held
+    /// Backspace read a few characters apart): the step before was a deletion at the end of the
+    /// text and at most one word was left. More than one word gone at once is a send.
+    fn ends_deletion_run(&self, field_key: &str, prev: &str) -> bool {
+        self.last_deletion.get(field_key) == Some(&prev.chars().count()) && prev.split_whitespace().count() <= 1
     }
 
     pub fn current(&self, field_key: &str) -> Option<&EditSession> {

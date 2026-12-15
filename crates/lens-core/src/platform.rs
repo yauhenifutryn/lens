@@ -34,6 +34,9 @@ pub struct WindowRead {
     pub lines: Vec<String>,
     /// The same without the focused editable field's value (for the stable hash).
     pub lines_without_focused: Vec<String>,
+    /// Text outside every editable field and its children: what the window shows (a page, a chat's
+    /// history), not what is being typed. Used to see a sent message appear in the conversation.
+    pub lines_static: Vec<String>,
     pub focused: Option<FocusInfo>,
     pub is_private: bool,
     pub node_count: usize,

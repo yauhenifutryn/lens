@@ -115,12 +115,9 @@ fn already_sent(front: &Value) -> Vec<Value> {
     let (Some(app), Some(title)) = (front["app"].as_str(), front["title"].as_str()) else { return vec![] };
     let Ok(store) = lens_core::store::Store::open_read_only(&lens_core::config::Paths::database()) else { return vec![] };
     let now = lens_core::now();
-    let rows: Vec<lens_core::fill::SentMessage> = store.sent_messages(now - 3.0 * 86400.0, 300).unwrap_or_default()
-        .into_iter()
-        .map(|(app, title, at, text)| lens_core::fill::SentMessage { app, title, at, text })
-        .collect();
+    let rows = store.sent_messages(now - 3.0 * 86400.0, 300).unwrap_or_default();
     let terms = lens_core::fill::related_terms(&lens_core::digest::clean_title(app, title), front["text"].as_str().unwrap_or(""), 8);
-    lens_core::fill::pick_sent(&rows, app, title, &terms, now)
+    lens_core::fill::pick_sent(&rows, app, title, front["url"].as_str(), &terms, now)
 }
 
 /// What was said before about the people and topics of the window in front, over the last week:

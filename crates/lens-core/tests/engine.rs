@@ -48,7 +48,7 @@ fn notes() -> AppInfo {
 }
 fn window(title: &str, url: Option<&str>, lines: &[&str]) -> WindowRead {
     let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-    WindowRead { title: title.into(), url: url.map(Into::into), lines_without_focused: lines.clone(), lines, ..Default::default() }
+    WindowRead { title: title.into(), url: url.map(Into::into), lines_without_focused: lines.clone(), lines_static: lines.clone(), lines, ..Default::default() }
 }
 fn composer() -> FocusInfo {
     FocusInfo { role: "AXTextArea".into(), subrole: None, name: Some("Message".into()), path: "AXWindow > AXGroup > AXTextArea".into() }
@@ -309,4 +309,112 @@ fn user_pause_stops_capture_and_typing_until_resumed() {
     e.on_signal(&sig(SignalKind::AppActivated, 1, 20.0), 20.0);
     e.tick(20.2);
     assert_eq!(e.store().search("record", 10).unwrap().len(), 1, "captures again after resume");
+}
+
+#[test]
+fn a_message_sent_from_an_electron_composer_is_stored_as_sent() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(app(4, "com.anthropic.claudefordesktop", "Claude"));
+    r.0.borrow_mut().window = Some(window("Claude", None, &["How can I help?"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 4, 100.0), 100.0);
+    e.tick(100.2);
+
+    r.0.borrow_mut().field = Some(FieldRead { focus: composer(), value: "\n".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 4, 110.0), 110.0);
+    for (at, v) in [(111.0, "whats going"), (112.0, "whats going pelase fix"), (113.0, "\n")] {
+        r.0.borrow_mut().field.as_mut().unwrap().value = v.into();
+        e.on_signal(&sig(SignalKind::ValueChanged, 4, at), at);
+    }
+    // The emptied composer sits there afterwards; polling it must not disturb the result.
+    e.tick(120.0);
+    e.tick(160.0);
+
+    let edits = e.store().recent_edits(0.0, 10).unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!((edits[0].after.as_str(), edits[0].outcome.as_str()), ("whats going pelase fix", "cleared"));
+    let evs = e.store().events(0.0, f64::MAX, 100).unwrap();
+    let ends: Vec<_> = evs.iter().filter(|x| x.kind == "typing_end").collect();
+    assert_eq!(ends.len(), 1);
+    assert_eq!((ends[0].detail["outcome"].as_str(), ends[0].detail["chars"].as_i64()), (Some("cleared"), Some(22)));
+}
+
+fn chatgpt() -> AppInfo {
+    app(5, "com.openai.chat", "ChatGPT")
+}
+/// A chat window: `history` is shown as static text, `draft` sits in the editable composer.
+fn chat(history: &[&str], draft: &str) -> WindowRead {
+    let mut w = window("ChatGPT", Some("app://-/index.html"), history);
+    if !draft.is_empty() {
+        w.lines.push(draft.into());
+        w.lines_without_focused.push(draft.into());
+    }
+    w
+}
+fn type_into(e: &mut Engine<FakeReader>, r: &FakeReader, focus: FocusInfo, values: &[(f64, &str)]) {
+    r.0.borrow_mut().field = Some(FieldRead { focus, value: "\n".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, values[0].0 - 1.0), values[0].0 - 1.0);
+    for (at, v) in values {
+        r.0.borrow_mut().field.as_mut().unwrap().value = v.to_string();
+        e.on_signal(&sig(SignalKind::ValueChanged, 5, *at), *at);
+    }
+}
+fn new_chat_composer() -> FocusInfo {
+    FocusInfo { role: "AXTextArea".into(), subrole: None, name: Some("Ask ChatGPT".into()), path: "AXWindow > AXGroup > AXGroup > AXTextArea".into() }
+}
+
+#[test]
+fn a_message_that_shows_up_in_the_chat_after_its_composer_was_replaced_counts_as_sent() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(chatgpt());
+    r.0.borrow_mut().window = Some(chat(&["What can I help with?"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 100.0), 100.0);
+    e.tick(100.2);
+    type_into(&mut e, &r, composer(), &[(111.0, "summarise the board"), (112.0, "summarise the board notes for Monday")]);
+    // The new chat swaps in another composer; the old one never reads empty.
+    r.0.borrow_mut().field = Some(FieldRead { focus: new_chat_composer(), value: "\n".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, 113.0), 113.0);
+    assert_eq!(e.store().recent_edits(0.0, 10).unwrap()[0].outcome, "blurred", "not sent until it is seen");
+    r.0.borrow_mut().window = Some(chat(&["summarise the board notes for Monday", "Here is a summary of the board notes"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 115.0), 115.0);
+    e.tick(115.2);
+    let edits = e.store().recent_edits(0.0, 10).unwrap();
+    assert_eq!((edits[0].after.as_str(), edits[0].outcome.as_str()), ("summarise the board notes for Monday", "cleared"));
+}
+
+#[test]
+fn a_draft_left_in_the_composer_is_not_a_send() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(chatgpt());
+    r.0.borrow_mut().window = Some(chat(&["What can I help with?"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 100.0), 100.0);
+    e.tick(100.2);
+    type_into(&mut e, &r, composer(), &[(111.0, "draft about the venue"), (112.0, "draft about the venue budget for January")]);
+    // Away and back: the draft is visible in the window, but only inside the editable composer.
+    r.0.borrow_mut().app = Some(notes());
+    r.0.borrow_mut().field = None;
+    r.0.borrow_mut().window = Some(window("Notes", None, &["shopping list"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 2, 120.0), 120.0);
+    e.tick(120.2);
+    r.0.borrow_mut().app = Some(chatgpt());
+    r.0.borrow_mut().window = Some(chat(&["What can I help with?"], "draft about the venue budget for January"));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 130.0), 130.0);
+    e.tick(130.2);
+    e.tick(400.0);
+    assert_ne!(e.store().recent_edits(0.0, 10).unwrap()[0].outcome, "cleared");
+}
+
+#[test]
+fn text_already_in_the_chat_before_typing_is_not_proof_of_a_send() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(chatgpt());
+    r.0.borrow_mut().window = Some(chat(&["the venue budget is 20500 PLN in total"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 100.0), 100.0);
+    e.tick(100.2);
+    // Quoting a line from the chat into the composer, then leaving it.
+    type_into(&mut e, &r, composer(), &[(111.0, "the venue budget"), (112.0, "the venue budget is 20500 PLN in total")]);
+    r.0.borrow_mut().field = Some(FieldRead { focus: new_chat_composer(), value: "\n".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, 113.0), 113.0);
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 115.0), 115.0);
+    e.tick(115.2);
+    assert_eq!(e.store().recent_edits(0.0, 10).unwrap()[0].outcome, "blurred");
 }

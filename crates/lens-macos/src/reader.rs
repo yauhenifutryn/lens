@@ -224,9 +224,10 @@ impl MacReader {
         let start = Instant::now();
         let mut r = WindowRead::default();
         let mut chars = 0usize;
-        let mut stack = vec![(unsafe { CFRetained::retain(std::ptr::NonNull::from(win)) }, 0usize)];
+        // The third item: inside an editable field (a web composer's text shows up as child elements).
+        let mut stack = vec![(unsafe { CFRetained::retain(std::ptr::NonNull::from(win)) }, 0usize, false)];
 
-        while let Some((el, depth)) = stack.pop() {
+        while let Some((el, depth, in_edit)) = stack.pop() {
             r.node_count += 1;
             if r.node_count > limits.max_nodes || chars > limits.max_chars {
                 r.truncated = true;
@@ -249,6 +250,7 @@ impl MacReader {
             let title = s(&v[3]);
             let desc = s(&v[4]);
             let is_focused = focused.is_some_and(|f| { let current: &AXUIElement = &el; f == current });
+            let in_edit = in_edit || EDITABLE_ROLES.contains(&role.as_str());
 
             let mut add = |text: Option<String>, exclude_from_hash: bool| {
                 let Some(t) = text else { return };
@@ -256,6 +258,9 @@ impl MacReader {
                 chars += t.chars().count();
                 if !exclude_from_hash {
                     r.lines_without_focused.push(t.clone());
+                }
+                if !in_edit {
+                    r.lines_static.push(t.clone());
                 }
                 r.lines.push(t);
             };
@@ -298,7 +303,7 @@ impl MacReader {
                 }
             }
             for c in children.into_iter().rev() {
-                stack.push((c, depth + 1));
+                stack.push((c, depth + 1, in_edit));
             }
         }
         r.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

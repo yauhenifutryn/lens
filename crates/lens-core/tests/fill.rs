@@ -1,4 +1,4 @@
-use lens_core::fill::{build_messages, clean_draft, clean_text, copy_note, elsewhere_texts, hint_mode, is_repeat, pick_sent, repeated, retry_note, related_terms, sent_texts, FieldTarget, FillSettings, Hotkey, Modifier, SentMessage};
+use lens_core::fill::{same_conversation, build_messages, clean_draft, clean_text, copy_note, elsewhere_texts, hint_mode, is_repeat, pick_sent, repeated, retry_note, related_terms, sent_texts, FieldTarget, FillSettings, Hotkey, Modifier, SentMessage};
 use serde_json::json;
 
 fn field(value: &str) -> FieldTarget {
@@ -180,7 +180,7 @@ fn an_empty_answer_to_a_hint_is_asked_for_again() {
 
 
 fn sent(app: &str, title: &str, mins_ago: f64, text: &str) -> SentMessage {
-    SentMessage { app: app.into(), title: title.into(), at: 10_000.0 - mins_ago * 60.0, text: text.into() }
+    SentMessage { app: app.into(), title: title.into(), url: None, at: 10_000.0 - mins_ago * 60.0, text: text.into() }
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn sent_messages_from_this_conversation_and_related_ones_elsewhere_are_kept() {
         sent("Safari", "Ola (DM) - Slack", 5.0, "ok"),
     ];
     let terms = vec!["meetup".to_string(), "budget".to_string()];
-    let got = pick_sent(&rows, "Safari", "Anna Nowak (DM) - Slack", &terms, 10_000.0);
+    let got = pick_sent(&rows, "Safari", "Anna Nowak (DM) - Slack", None, &terms, 10_000.0);
     let texts: Vec<&str> = got.iter().map(|v| v["text"].as_str().unwrap()).collect();
     assert_eq!(got[0]["where"], "this conversation", "newest from this conversation first: {got:?}");
     assert!(texts[0].contains("venue options"), "unread count in the title does not split the conversation");
@@ -252,4 +252,36 @@ fn copying_a_message_sent_elsewhere_gets_a_shorter_retry() {
     assert!(copy_note(copy, &elsewhere, &"A long document that is continued here. ".repeat(20)).is_none(), "continuations are left alone");
     let short = vec!["Deck: Partners / 2027 / v3.".to_string()];
     assert!(copy_note("It is in Partners / 2027 / v3.", &short, "").is_none(), "a short message has to be repeated to answer at all");
+}
+
+#[test]
+fn conversations_are_told_apart_by_title_or_by_a_chat_specific_url() {
+    let claude_a = Some("https://claude.ai/epitaxy/local_aaa");
+    let claude_b = Some("https://claude.ai/epitaxy/local_bbb");
+    // The Claude app's window is always titled "Claude": the per-chat URL decides.
+    assert!(same_conversation("Claude", "Claude", claude_a, "Claude", "Claude", claude_a));
+    assert!(!same_conversation("Claude", "Claude", claude_a, "Claude", "Claude", claude_b));
+    // ChatGPT's URL is the same for every chat: the title typed under decides.
+    let app_url = Some("app://-/index.html");
+    assert!(same_conversation("ChatGPT", "Board notes", app_url, "ChatGPT", "Board notes", app_url));
+    assert!(!same_conversation("ChatGPT", "Board notes", app_url, "ChatGPT", "Immigration office", app_url));
+    // WhatsApp Web: one bare URL and a generic title for every chat, so nothing is "this conversation".
+    let wa = Some("https://web.whatsapp.com/");
+    assert!(!same_conversation("Safari", "(2) WhatsApp", wa, "Safari", "WhatsApp", wa));
+    // Same title, different web pages: different conversations; unread counts do not matter.
+    assert!(!same_conversation("Safari", "Inbox - Gmail", Some("https://mail.google.com/#inbox/a"), "Safari", "Inbox - Gmail", Some("https://mail.google.com/#inbox/b")));
+    assert!(same_conversation("Safari", "(3) Anna (DM) - Slack", Some("https://app.slack.com/client/T1/D1"), "Safari", "Anna (DM) - Slack", Some("https://app.slack.com/client/T1/D1")));
+    assert!(!same_conversation("Safari", "Anna", None, "WhatsApp", "Anna", None), "different apps");
+}
+
+#[test]
+fn messages_from_other_chats_in_the_same_app_are_not_this_conversation() {
+    let mut a = sent("ChatGPT", "Board notes", 2.0, "Summarise the board notes for Monday please");
+    let mut b = sent("ChatGPT", "Immigration office", 5.0, "Draft a polite email to the immigration office");
+    a.url = Some("app://-/index.html".into());
+    b.url = a.url.clone();
+    let got = pick_sent(&[a, b], "ChatGPT", "Immigration office", Some("app://-/index.html"), &[], 10_000.0);
+    let here: Vec<&str> = got.iter().filter(|v| v["where"] == "this conversation").map(|v| v["text"].as_str().unwrap()).collect();
+    assert_eq!(here, vec!["Draft a polite email to the immigration office"]);
+    assert!(got.iter().any(|v| v["where"] == "ChatGPT, Board notes"), "the other chat is elsewhere: {got:?}");
 }

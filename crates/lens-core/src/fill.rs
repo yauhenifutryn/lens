@@ -282,9 +282,41 @@ fn plain(s: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct SentMessage {
     pub app: String,
+    /// The window title when it was typed.
     pub title: String,
+    pub url: Option<String>,
     pub at: f64,
     pub text: String,
+}
+
+fn is_web(url: Option<&str>) -> bool {
+    url.is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+}
+
+/// A web URL that names one page or chat: something after the host ("web.whatsapp.com/" names none).
+fn is_specific(url: Option<&str>) -> bool {
+    is_web(url) && url.and_then(|u| u.split_once("://")).is_some_and(|(_, rest)| {
+        rest.split_once('/').is_some_and(|(_, path)| !path.trim_matches('/').is_empty())
+    })
+}
+
+/// Whether two messages were typed in the same conversation. Different web pages are different
+/// conversations, and a site whose address names no page tells none apart. Otherwise the window titles decide (unread counts and app names ignored); when
+/// the title says nothing (the Claude app's window is just "Claude"), a URL that names one chat
+/// decides. With neither, nothing is the same conversation.
+pub fn same_conversation(app_a: &str, title_a: &str, url_a: Option<&str>, app_b: &str, title_b: &str, url_b: Option<&str>) -> bool {
+    if app_a != app_b || (is_web(url_a) && is_web(url_b) && url_a != url_b) {
+        return false;
+    }
+    // A site whose address never changes (web.whatsapp.com/) cannot tell its chats apart.
+    if is_web(url_a) && !is_specific(url_a) {
+        return false;
+    }
+    let (ta, tb) = (crate::digest::clean_title(app_a, title_a), crate::digest::clean_title(app_b, title_b));
+    if !ta.is_empty() && !tb.is_empty() {
+        return ta == tb;
+    }
+    is_specific(url_a) && url_a == url_b
 }
 
 const SENT_HERE: usize = 6;
@@ -304,13 +336,12 @@ fn ago(secs: f64) -> String {
 }
 
 /// What the user already sent that matters for the field in front: the newest messages in this
-/// conversation (same app and tidy title), then related ones elsewhere (sharing a term with the
+/// conversation (see `same_conversation`), then related ones elsewhere (sharing a term with the
 /// window in front, or sent in the last minutes). Very short messages ("ok") are left out.
-pub fn pick_sent(rows: &[SentMessage], front_app: &str, front_title: &str, terms: &[String], now: f64) -> Vec<Value> {
-    let here_title = crate::digest::clean_title(front_app, front_title);
+pub fn pick_sent(rows: &[SentMessage], front_app: &str, front_title: &str, front_url: Option<&str>, terms: &[String], now: f64) -> Vec<Value> {
     let mut rows: Vec<&SentMessage> = rows.iter().filter(|r| plain(&r.text).split(' ').count() >= 3).collect();
     rows.sort_by(|a, b| b.at.total_cmp(&a.at));
-    let same = |r: &SentMessage| r.app == front_app && crate::digest::clean_title(&r.app, &r.title) == here_title && !here_title.is_empty();
+    let same = |r: &SentMessage| same_conversation(&r.app, &r.title, r.url.as_deref(), front_app, front_title, front_url);
     let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).filter(|t| t.len() >= 3).collect();
     let related = |r: &SentMessage| {
         let words = plain(&r.text);
@@ -333,18 +364,16 @@ fn sent_items(ctx: &Value) -> Vec<(String, String, String)> {
     let mut out: Vec<(String, String, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for v in ctx["you_already_sent"].as_array().into_iter().flatten() {
-        if let Some(t) = v["text"].as_str().filter(|t| !t.trim().is_empty()) {
-            if seen.insert(plain(t)) {
+        if let Some(t) = v["text"].as_str().filter(|t| !t.trim().is_empty())
+            && seen.insert(plain(t)) {
                 out.push((v["where"].as_str().unwrap_or("").into(), v["when"].as_str().unwrap_or("").into(), t.into()));
             }
-        }
     }
     for v in ctx["typing"].as_array().into_iter().flatten().filter(|t| t["already_sent"] == true) {
-        if let Some(t) = v["after"].as_str().filter(|t| !t.trim().is_empty()) {
-            if seen.insert(plain(t)) {
+        if let Some(t) = v["after"].as_str().filter(|t| !t.trim().is_empty())
+            && seen.insert(plain(t)) {
                 out.insert(0, (v["title"].as_str().unwrap_or("this conversation").into(), "just now".into(), t.into()));
             }
-        }
     }
     out
 }
