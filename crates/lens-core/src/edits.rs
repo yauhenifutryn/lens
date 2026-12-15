@@ -66,6 +66,13 @@ pub fn continues(earlier: &str, later: &str) -> bool {
     a.split(' ').count() >= 8 && head(&a) == head(&b)
 }
 
+/// A field that takes a message or document text (multi-line, or named like a message box), as
+/// opposed to a form field such as an email, a name or a file name.
+pub fn is_message_field(role: Option<&str>, name: Option<&str>) -> bool {
+    const WORDS: &[&str] = &["message", "reply", "send", "ask", "prompt", "chat", "comment", "write", "compose", "body", "post", "say", "anything"];
+    role == Some("AXTextArea") || name.is_some_and(|n| { let n = n.to_lowercase(); WORDS.iter().any(|w| n.contains(w)) })
+}
+
 /// A line a mail app shows right after sending ("Message sent" in Gmail), in English or Polish.
 pub fn is_sent_notice(line: &str) -> bool {
     matches!(line.trim().trim_end_matches('.').to_lowercase().as_str(),

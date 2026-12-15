@@ -402,3 +402,15 @@ fn a_send_read_twice_is_repaired_to_one() {
     assert_eq!(times, vec![5000.0, 100.0]);
     assert_eq!(s.search("tale", 10).unwrap().len(), 2);
 }
+
+#[test]
+fn typing_in_secret_fields_recorded_before_the_rule_is_never_returned() {
+    let (_d, mut s) = temp_store();
+    let safari = SurfaceInfo { bundle_id: "com.apple.Safari".into(), app_name: "Safari".into(), window_title: "Login".into(), url: None, is_browser: true, is_private_window: false };
+    s.record_edit(&session("o", "com.apple.Safari|Login|AXWebArea > AXTextField|Kod SMS z 15.12.2026", "81026622", &[], Outcome::Blurred, 100.0), &safari, Some("AXTextField")).unwrap();
+    s.record_edit(&session("m", "com.apple.Safari|Login|AXWebArea > AXTextArea|Message", "hello there friend", &[], Outcome::Blurred, 110.0), &safari, Some("AXTextArea")).unwrap();
+    let rows = s.edits_between(0.0, 1000.0, None, 10).unwrap();
+    assert_eq!(rows.iter().map(|e| e.after.as_str()).collect::<Vec<_>>(), vec!["hello there friend"]);
+    assert!(s.search("81026622", 10).unwrap().is_empty());
+    assert_eq!(rows[0].field_key, "com.apple.Safari|Login|AXWebArea > AXTextArea|Message");
+}

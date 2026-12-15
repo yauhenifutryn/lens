@@ -193,7 +193,7 @@ pub fn day_view(d: NaiveDate) -> Result<Value, String> {
             json!({
                 "hour": format!("{:02}:00-{:02}:00", h, (h + 1) % 24),
                 "summary": c.map(|c| c.bullets.clone()),
-                "top_windows": acts.iter().take(5).map(|a| json!({
+                "top_windows": acts.iter().take(3).map(|a| json!({
                     "app": a.app, "title": if a.topic.is_empty() { a.app.clone() } else { a.topic.clone() },
                     "site": a.domain, "minutes": (a.seconds / 60.0 * 10.0).round() / 10.0, "snapshot_id": a.latest_id,
                 })).collect::<Vec<_>>(),

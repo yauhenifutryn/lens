@@ -194,3 +194,13 @@ fn a_later_go_carries_on_an_earlier_one_when_it_adds_to_or_edits_it() {
     assert!(!continues("ok thanks", "ok thanks"), "the same short text twice is two messages");
     assert!(!continues("see you at the venue tomorrow", "budget for the venue"));
 }
+
+#[test]
+fn message_boxes_are_told_from_form_fields() {
+    use lens_core::edits::is_message_field;
+    assert!(is_message_field(Some("AXTextArea"), Some("Prompt")));
+    assert!(is_message_field(Some("AXTextField"), Some("Message to Kacper")));
+    assert!(is_message_field(Some("AXTextField"), Some("Ask anything")));
+    assert!(!is_message_field(Some("AXTextField"), Some("Email or phone")));
+    assert!(!is_message_field(Some("AXTextField"), Some("saveAsNameTextField")));
+}

@@ -153,12 +153,32 @@ pub(crate) fn typing_json(e: &EditRow, max_chars: usize) -> Value {
         "text": clip(&e.after, max_chars), "started": when(e.started_at), "updated": when(e.updated_at) })
 }
 
+/// Typing sessions for a tool result, newest first, each with its status, plus: replaced_by, when
+/// a later go in the same field carried the text on (an earlier version, not an abandoned draft);
+/// and status "form" for unsent text in a form field (an email, a file name), not a message.
+pub(crate) fn typing_list(edits: &[EditRow], max_chars: usize) -> Vec<Value> {
+    edits.iter().enumerate().map(|(i, e)| {
+        let mut v = typing_json(e, max_chars);
+        if e.outcome != "cleared" && !e.is_search {
+            // Newer sessions come first in `edits`.
+            if let Some(later) = edits[..i].iter().rev().find(|l| l.field_key == e.field_key && l.started_at > e.started_at
+                && l.started_at - e.updated_at <= 900.0 && lens_core::edits::continues(&e.after, &l.after)) {
+                v["replaced_by"] = json!(later.id);
+            } else if !lens_core::edits::is_message_field(e.field_role.as_deref(), e.field_name.as_deref()) {
+                v["status"] = json!("form");
+            }
+        }
+        v
+    }).collect()
+}
+
 /// Typing in a window, split the way questions about it are asked: messages sent, drafts left
 /// unsent, and what went into search and address boxes.
 fn typing_groups(edits: &[EditRow], sent_max: usize, other_max: usize) -> Value {
-    let sent: Vec<Value> = edits.iter().filter(|e| !e.is_search && e.outcome == "cleared").take(sent_max).map(|e| typing_json(e, 600)).collect();
-    let drafts: Vec<Value> = edits.iter().filter(|e| !e.is_search && e.outcome != "cleared" && !e.after.trim().is_empty())
-        .take(other_max).map(|e| typing_json(e, 600)).collect();
+    let all = typing_list(edits, 600);
+    let sent: Vec<Value> = all.iter().filter(|v| v["status"] == "sent").take(sent_max).cloned().collect();
+    let drafts: Vec<Value> = all.iter().zip(edits).filter(|(v, e)| v["status"] == "not sent" && v["replaced_by"].is_null() && !e.after.trim().is_empty())
+        .take(other_max).map(|(v, _)| v.clone()).collect();
     let searches: Vec<Value> = edits.iter().filter(|e| e.is_search && !e.after.trim().is_empty()).take(other_max)
         .map(|e| json!({ "edit_id": e.id, "app": e.app_name, "text": clip(&e.after, 120), "time": when(e.updated_at) })).collect();
     json!({ "sent": sent, "not_sent": drafts, "searches": searches })
@@ -232,7 +252,7 @@ pub struct TypingArgs {
     pub to: Option<String>,
     #[schemars(description = "Only this app, any case")]
     pub app: Option<String>,
-    #[schemars(description = "'sent', 'not_sent', 'search' or 'all' (default: sent and not_sent, no searches)")]
+    #[schemars(description = "'sent', 'not_sent' (abandoned drafts), 'search', 'form' or 'all' (default: sent and not_sent)")]
     pub status: Option<String>,
     #[schemars(description = "Max sessions, newest first, default 50, max 200")]
     pub limit: Option<usize>,
@@ -314,8 +334,14 @@ pub fn current_context_value(minutes: f64) -> Result<Value, String> {
     let now = lens_core::now();
     let st = s.status().map_err(|e| e.to_string())?;
     let since = now - minutes * 60.0;
-    let snaps = s.recent(since, 200).map_err(|e| e.to_string())?;
+    let mut snaps = s.recent(since, 200).map_err(|e| e.to_string())?;
+    // Capture paused (screen locked, idle): show what was last in front rather than nothing.
+    if snaps.is_empty() {
+        snaps = s.recent(0.0, 1).map_err(|e| e.to_string())?;
+    }
     let latest = snaps.iter().max_by(|a, b| a.last_seen.total_cmp(&b.last_seen));
+    // When paused, the typing and events around the last capture.
+    let since = latest.map(|l| since.min(l.last_seen - minutes * 60.0)).unwrap_or(since);
     let edits = s.recent_edits(since, 10).map_err(|e| e.to_string())?;
     let events = s.events(since, f64::MAX, 400).map_err(|e| e.to_string())?;
     let mut chrome = std::collections::HashMap::new();
@@ -465,7 +491,8 @@ match); open get_snapshot (around= the same words) for more; typing hits (kind e
 
     #[tool(description = "Everything the user typed in a time window (a day, an afternoon), newest first, each with app, \
 window, field, text and status: sent (the message left the box), not_sent (left in the field or abandoned) or search \
-(address and search boxes). Use for 'what did I send today', 'what did I write to X but not send', 'what did I type \
+(address and search boxes) or form (unsent text in a form field: an email, a file name). An unsent go that a \
+later one in the same field carried on has replaced_by (the later edit_id) and is left out of not_sent. Use for 'what did I send today', 'what did I write to X but not send', 'what did I type \
 this morning'. Open get_snapshot edit_ids for a long text in full.")]
     fn typing(&self, Parameters(a): Parameters<TypingArgs>) -> String {
         let t0 = std::time::Instant::now();
@@ -475,13 +502,16 @@ this morning'. Open get_snapshot edit_ids for a long text in full.")]
             let want = a.status.as_deref().unwrap_or("").trim().to_lowercase().replace([' ', '-'], "_");
             let limit = a.limit.unwrap_or(50).clamp(1, 200);
             let rows = store()?.edits_between(from, to, a.app.as_deref().filter(|x| !x.trim().is_empty()), 5000).map_err(|e| e.to_string())?;
-            let kept: Vec<Value> = rows.iter().filter(|e| !e.after.trim().is_empty()).map(|e| (e, typing_json(e, 600)))
-                .filter(|(_, v)| match want.as_str() {
+            let kept: Vec<Value> = typing_list(&rows, 600).into_iter().zip(&rows).filter(|(_, e)| !e.after.trim().is_empty())
+                .map(|(v, _)| v)
+                .filter(|v| match want.as_str() {
                     "all" => true,
-                    "sent" | "not_sent" | "search" => v["status"] == want.replace('_', " "),
-                    _ => v["status"] != "search",
+                    // Abandoned drafts only: not earlier versions of something sent or continued later.
+                    "not_sent" => v["status"] == "not sent" && v["replaced_by"].is_null(),
+                    "sent" | "search" | "form" => v["status"] == want.as_str(),
+                    _ => v["status"] == "sent" || (v["status"] == "not sent" && v["replaced_by"].is_null()),
                 })
-                .map(|(_, v)| v).collect();
+                .collect();
             let total = kept.len();
             Ok(json!({ "from": when(from), "to": when(to), "total": total, "shown": total.min(limit),
                 "typing": kept.into_iter().take(limit).collect::<Vec<_>>() }))
@@ -671,6 +701,27 @@ pub fn run_http(port: u16, until_ctrl_c: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn typed(id: i64, key: &str, role: &str, text: &str, outcome: &str, start: f64, end: f64) -> EditRow {
+        EditRow { id, field_name: key.rsplit('|').next().map(str::to_string), is_search: false, field_key: key.into(), app_name: "Safari".into(),
+            window_title: "w".into(), url: None, field_role: Some(role.into()), before: String::new(), after: text.into(),
+            deleted_fragments: vec![], edit_count: 3, outcome: outcome.into(), started_at: start, updated_at: end }
+    }
+
+    #[test]
+    fn drafts_carried_on_later_are_linked_and_form_fields_are_not_messages() {
+        let body = "b|Re: slot - Gmail|AXWebArea > AXTextArea|Message Body";
+        // Newest first, as the store returns them.
+        let rows = vec![
+            typed(3, body, "AXTextArea", "Great, I booked a slot on the 17th at 5 pm", "cleared", 200.0, 210.0),
+            typed(2, "b|Login|AXWebArea > AXTextField|Email or phone", "AXTextField", "me@example.com", "blurred", 150.0, 151.0),
+            typed(1, body, "AXTextArea", "Great, I booked a slot", "blurred", 100.0, 110.0),
+        ];
+        let v = typing_list(&rows, 600);
+        assert_eq!(v[0]["status"], "sent");
+        assert_eq!(v[1]["status"], "form");
+        assert_eq!((v[2]["status"].as_str(), v[2]["replaced_by"].as_i64()), (Some("not sent"), Some(3)));
+    }
 
     fn ev(id: i64, kind: &str, surface: Option<i64>, dwell: Option<f64>, snap: Option<i64>, detail: Value) -> EventRow {
         EventRow { id, at: 1797300000.0 + id as f64, kind: kind.into(), bundle_id: None, app_name: Some("Claude".into()),

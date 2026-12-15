@@ -94,6 +94,8 @@ pub struct EditRow {
     pub field_name: Option<String>,
     /// Typed into a search or address box rather than a message or document.
     pub is_search: bool,
+    /// "bundle|title|path|name" of the field.
+    pub field_key: String,
     pub app_name: String,
     pub window_title: String,
     pub url: Option<String>,
@@ -322,6 +324,10 @@ fn event_row(r: &Row) -> rusqlite::Result<EventRow> {
         dwell_s: r.get(10)?,
         detail: serde_json::from_str(&detail).unwrap_or(serde_json::Value::Null),
     })
+}
+
+fn secret_key(field_key: &str) -> bool {
+    field_key.rsplit('|').next().is_some_and(crate::privacy::is_secret_field_name)
 }
 
 const MARK_SENT: &str = "UPDATE events SET detail=json_set(detail, '$.outcome', 'cleared', '$.chars', (SELECT length(after_text) FROM edits WHERE id=?1)) WHERE edit_id=?1 AND kind='typing_end'";
@@ -818,12 +824,13 @@ impl Store {
                e.deleted_fragments, e.edit_count, e.outcome, e.started_at, e.updated_at, e.field_key
              FROM edits e JOIN surfaces s ON s.id=e.surface_id
              WHERE {cond} ORDER BY e.updated_at DESC LIMIT {limit}"))?;
-        st.query_map(args, |r| {
+        let rows: Vec<EditRow> = st.query_map(args, |r| {
             let frags: String = r.get(7)?;
             let key: String = r.get(12)?;
             Ok(EditRow {
                 field_name: key.rsplit('|').next().filter(|n| !n.is_empty()).map(str::to_string),
                 is_search: crate::edits::is_search_field(&key),
+                field_key: key.clone(),
                 id: r.get(0)?,
                 app_name: r.get(1)?,
                 window_title: r.get(2)?,
@@ -838,7 +845,9 @@ impl Store {
                 updated_at: r.get(11)?,
             })
         })?
-        .collect()
+        .collect::<Result<_>>()?;
+        // Typing in a code, PIN or card field recorded before such fields were refused is never shown.
+        Ok(rows.into_iter().filter(|e| !secret_key(&e.field_key)).collect())
     }
 
     /// Messages the user sent since `since` (typing sessions that ended with the field cleared),
@@ -858,7 +867,7 @@ impl Store {
             Ok((key, crate::fill::SentMessage { app: r.get(0)?, title, url: r.get(3)?, at: r.get(4)?, text: r.get(5)? }))
         })?.collect::<Result<Vec<_>>>()?;
         // An address bar or search box empties on Enter too; that is a search, not a message.
-        Ok(rows.into_iter().filter(|(k, _)| !crate::edits::is_search_field(k)).map(|(_, m)| m).take(limit.max(0) as usize).collect())
+        Ok(rows.into_iter().filter(|(k, _)| !crate::edits::is_search_field(k) && !secret_key(k)).map(|(_, m)| m).take(limit.max(0) as usize).collect())
     }
 
     /// Events with `since <= at <= until`, in the order they happened.
@@ -927,6 +936,7 @@ impl Store {
              WHERE edits_fts MATCH ?1 AND e.updated_at >= ?2 ORDER BY rank LIMIT ?3",
         )?;
         hits.extend(st.query_map(params![q, since, limit], hit(HitKind::Edit))?.collect::<Result<Vec<_>>>()?);
+        hits.retain(|h| h.kind != HitKind::Edit || self.edit(h.id).ok().flatten().is_some());
         hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
         hits.truncate(limit.max(0) as usize);
         Ok(hits)
@@ -980,6 +990,7 @@ impl Store {
                AND e.updated_at >= ?4 AND e.started_at <= ?5
              ORDER BY {order} LIMIT ?2"))?;
         hits.extend(st.query_map(params![q, fetch, f.app, since, until], hit(HitKind::Edit))?.collect::<Result<Vec<_>>>()?);
+        hits.retain(|h| h.kind != HitKind::Edit || self.edit(h.id).ok().flatten().is_some());
         if f.newest_first {
             hits.sort_by(|a, b| b.last_seen.total_cmp(&a.last_seen));
         } else {
