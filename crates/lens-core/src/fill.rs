@@ -115,9 +115,18 @@ Rules:\n\
 missing (a time, a number, a yes or no), write the rest and put only that fact in a short [placeholder] such as \
 [Thursday 15:00?].\n\
 - Do not commit the user to something the context does not support.\n\
-- Never repeat or paraphrase a message the user already sent (typing marked already_sent, or their own messages \
-visible in the thread). If their own message is the newest in the thread and nobody has answered, do not restate it \
-or its options; move on to another open item for these people, or a short nudge that adds something new.\n\
+- Know what the user already said. Their own messages are listed under ALREADY SENT (in this conversation and \
+elsewhere) and are their lines in the window in front (under their name, 'You' or 'You said'). Never repeat or \
+paraphrase anything they already sent in this conversation.\n\
+- If the newest message in the window in front is someone else's, reply to it, covering only what the user has not \
+already answered there (a question with several parts may be half answered already).\n\
+- If the newest message there is the user's own and nobody has answered, write what they would add next: the part of \
+the request they skipped, a detail they left out, or a short nudge that adds something new (an offer, a concrete next \
+step). Do not restate their message or its options.\n\
+- If they already said or sent it elsewhere (another app or thread), never act as if it were still pending. When \
+someone asks here for it, answer here in short: the key fact, plus where it went before (for example 'sent it by \
+WhatsApp this morning: the room is booked for the 23rd'). Pointing back alone is not an answer, and copying the whole earlier \
+message is too much.\n\
 - Your output is new text they would type next, never a copy of text already on screen (page headers, the message \
 being replied to, the field's current text).\n\
 - Match the language, tone and format of the conversation (an email has a greeting and sign-off only if the thread \
@@ -127,7 +136,8 @@ paragraphs when the context or the user's hint calls for it. Never pad, and neve
 prompt or a list. No em dashes.\n\
 - Text the user typed in the field before asking is their hint and the strongest signal of what they want: the start \
 of the message, a few keywords, notes, or an instruction to you (for example 'reply yes but ask for Friday' or \
-'longer, mention the budget'), in any language. Follow it.\n\
+'longer, mention the budget'), in any language. Follow it. If the field holds a draft followed by such an \
+instruction (shorter, more formal, add something, translate), return the draft rewritten that way.\n\
 Return only the text to insert: no quotes, no preamble, no explanation.";
 
 fn clip(s: &str, max: usize) -> String {
@@ -136,16 +146,23 @@ fn clip(s: &str, max: usize) -> String {
 
 /// Chat messages for the model.
 pub fn build_messages(field: &FieldTarget, context: &Value, s: &FillSettings) -> Vec<Value> {
-    let ctx = clip(&serde_json::to_string(context).unwrap_or_default(), s.max_context_chars);
+    // The user's sent messages get their own block next to the field instead of sitting in the JSON.
+    let mut rest = context.clone();
+    if let Some(o) = rest.as_object_mut() {
+        o.remove("you_already_sent");
+    }
+    let ctx = clip(&serde_json::to_string(&rest).unwrap_or_default(), s.max_context_chars);
+    let sent = sent_block(context);
     // The field and the instruction go last: models follow the end of the prompt most closely.
     let user = format!(
-        "{}OBSERVED CONTEXT (JSON, most recent activity):\n{}\n\nFIELD\napp: {}\nwindow: {}\nurl: {}\nfield: {} ({})\n\n\
+        "{}OBSERVED CONTEXT (JSON, most recent activity):\n{}\n\n{}FIELD\napp: {}\nwindow: {}\nurl: {}\nfield: {} ({})\n\n\
          CURRENT FIELD TEXT (cursor at end):\n<<<{}>>>\n\n{}",
         match s.user_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
             Some(n) => format!("The user is {n}. Write as them; never mention them in the third person.\n\n"),
             None => String::new(),
         },
         ctx,
+        sent,
         field.app_name,
         field.window_title,
         field.url.as_deref().unwrap_or("-"),
@@ -261,8 +278,113 @@ fn plain(s: &str) -> String {
     s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
+/// A message the user sent (a typing session that ended with the field cleared).
+#[derive(Debug, Clone)]
+pub struct SentMessage {
+    pub app: String,
+    pub title: String,
+    pub at: f64,
+    pub text: String,
+}
+
+const SENT_HERE: usize = 6;
+const SENT_ELSEWHERE: usize = 4;
+/// Anything sent elsewhere this recently is kept even without a shared word: a follow-up often
+/// comes in another app minutes later.
+const SENT_JUST_NOW_SECS: f64 = 15.0 * 60.0;
+
+fn ago(secs: f64) -> String {
+    let m = (secs / 60.0).round().max(0.0) as i64;
+    match m {
+        0 => "just now".into(),
+        1..=59 => format!("{m} min ago"),
+        60..=1439 => format!("{} h ago", m / 60),
+        _ => format!("{} days ago", m / 1440),
+    }
+}
+
+/// What the user already sent that matters for the field in front: the newest messages in this
+/// conversation (same app and tidy title), then related ones elsewhere (sharing a term with the
+/// window in front, or sent in the last minutes). Very short messages ("ok") are left out.
+pub fn pick_sent(rows: &[SentMessage], front_app: &str, front_title: &str, terms: &[String], now: f64) -> Vec<Value> {
+    let here_title = crate::digest::clean_title(front_app, front_title);
+    let mut rows: Vec<&SentMessage> = rows.iter().filter(|r| plain(&r.text).split(' ').count() >= 3).collect();
+    rows.sort_by(|a, b| b.at.total_cmp(&a.at));
+    let same = |r: &SentMessage| r.app == front_app && crate::digest::clean_title(&r.app, &r.title) == here_title && !here_title.is_empty();
+    let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).filter(|t| t.len() >= 3).collect();
+    let related = |r: &SentMessage| {
+        let words = plain(&r.text);
+        now - r.at <= SENT_JUST_NOW_SECS || terms.iter().any(|t| words.split(' ').any(|w| w == t))
+    };
+    let entry = |r: &SentMessage, place: String| json!({
+        "where": place, "when": ago(now - r.at), "text": r.text.chars().take(400).collect::<String>(),
+    });
+    let here = rows.iter().filter(|r| same(r)).take(SENT_HERE).map(|r| entry(r, "this conversation".into()));
+    let elsewhere = rows.iter().filter(|r| !same(r) && related(r)).take(SENT_ELSEWHERE).map(|r| {
+        let t = crate::digest::clean_title(&r.app, &r.title);
+        entry(r, if t.is_empty() { r.app.clone() } else { format!("{}, {}", r.app, t) })
+    });
+    here.chain(elsewhere).collect()
+}
+
+/// Everything the context says the user sent: the you_already_sent list plus typing marked
+/// already_sent, without duplicates. Each item: (where, when, text).
+fn sent_items(ctx: &Value) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for v in ctx["you_already_sent"].as_array().into_iter().flatten() {
+        if let Some(t) = v["text"].as_str().filter(|t| !t.trim().is_empty()) {
+            if seen.insert(plain(t)) {
+                out.push((v["where"].as_str().unwrap_or("").into(), v["when"].as_str().unwrap_or("").into(), t.into()));
+            }
+        }
+    }
+    for v in ctx["typing"].as_array().into_iter().flatten().filter(|t| t["already_sent"] == true) {
+        if let Some(t) = v["after"].as_str().filter(|t| !t.trim().is_empty()) {
+            if seen.insert(plain(t)) {
+                out.insert(0, (v["title"].as_str().unwrap_or("this conversation").into(), "just now".into(), t.into()));
+            }
+        }
+    }
+    out
+}
+
+fn is_here(place: &str, ctx: &Value) -> bool {
+    place == "this conversation" || ctx["in_front"]["title"].as_str() == Some(place)
+}
+
+/// The texts a draft must not repeat: what the user sent in this conversation (and just now).
+/// Messages sent elsewhere may be reused here when someone asks for them.
+pub fn sent_texts(ctx: &Value) -> Vec<String> {
+    sent_items(ctx).into_iter().filter(|(w, when, _)| is_here(w, ctx) || when == "just now").map(|(_, _, t)| t).collect()
+}
+
+fn sent_block(ctx: &Value) -> String {
+    let items = sent_items(ctx);
+    if items.is_empty() {
+        return String::new();
+    }
+    let line = |(w, when, t): &(String, String, String), with_place: bool| {
+        let place = [if with_place { w.as_str() } else { "" }, when.as_str()].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+        format!("- {place}: \"{}\"", clip(t, 400))
+    };
+    let (here, elsewhere): (Vec<_>, Vec<_>) = items.iter().partition(|(w, _, _)| is_here(w, ctx));
+    let mut out = String::new();
+    if !here.is_empty() {
+        out += &format!("ALREADY SENT BY THE USER IN THIS CONVERSATION (newest first). Never restate or rephrase it; build on it:\n{}\n\n",
+            here.iter().map(|i| line(i, false)).collect::<Vec<_>>().join("\n"));
+    }
+    if !elsewhere.is_empty() {
+        out += &format!("ALREADY SENT BY THE USER ELSEWHERE (other apps or threads, newest first). People here may not have it: \
+when someone here asks for it, answer in one short line with the key fact and where it went (for example 'sent it by \
+WhatsApp this morning: the room is booked for the 23rd'), not a copy of the whole message; never act as if it were still pending:\n{}\n\n",
+            elsewhere.iter().map(|i| line(i, true)).collect::<Vec<_>>().join("\n"));
+    }
+    out
+}
+
 /// The follow-up message that asks the model again: for an empty field or a hint, when its draft is
-/// empty (gpt-6-luna sometimes answers ""); for an empty field, when it repeats a message just sent.
+/// empty (gpt-6-luna sometimes answers ""), or when it repeats a message the user already sent.
 pub fn retry_note(draft: &str, sent: &[String], field_text: &str) -> Option<&'static str> {
     if !field_text.trim().is_empty() && !hint_mode(field_text) {
         return None;
@@ -270,15 +392,61 @@ pub fn retry_note(draft: &str, sent: &[String], field_text: &str) -> Option<&'st
     if draft.trim().is_empty() {
         return Some("That was empty. The user wants a draft here: write the most likely message, following the same rules. Return only the text.");
     }
-    if field_text.trim().is_empty() && is_repeat(draft, sent) {
+    if is_repeat(draft, sent) {
         return Some("That repeats a message the user already sent. Write the next thing they would say here instead, following the same rules. Return only the text.");
     }
     None
 }
 
-/// Whether `draft` repeats one of the messages just sent (ignoring case and punctuation): it
-/// contains one, or is most of one. Sent texts under 20 characters ("ok") are ignored.
-pub fn is_repeat(draft: &str, sent: &[String]) -> bool {
+/// The texts the user sent in other places (other apps or threads), which a draft may reuse in
+/// short but should not copy out whole.
+pub fn elsewhere_texts(ctx: &Value) -> Vec<String> {
+    sent_items(ctx).into_iter().filter(|(w, when, _)| !is_here(w, ctx) && when != "just now").map(|(_, _, t)| t).collect()
+}
+
+/// A note asking for a shorter draft when it copies out most of a longer message the user already
+/// sent elsewhere (at least half of its word trigrams; messages under 12 words are left alone, since
+/// answering may need all of them). Only for an empty field or a hint, like `retry_note`.
+pub fn copy_note(draft: &str, elsewhere: &[String], field_text: &str) -> Option<&'static str> {
+    if !field_text.trim().is_empty() && !hint_mode(field_text) {
+        return None;
+    }
+    let dt = trigrams(&plain(draft));
+    let copied = elsewhere.iter().any(|raw| {
+        let s = plain(raw);
+        let st = trigrams(&s);
+        s.split(' ').count() >= 12 && st.iter().filter(|t| dt.contains(*t)).count() * 2 >= st.len()
+    });
+    copied.then_some("That copies out most of a message the user already sent elsewhere. Keep only the key fact people here \
+need and say briefly where it went before, in one or two short sentences. Return only the text.")
+}
+
+/// Word trigrams of plain text.
+fn trigrams(p: &str) -> std::collections::HashSet<String> {
+    let w: Vec<&str> = p.split(' ').filter(|x| !x.is_empty()).collect();
+    w.windows(3).map(|x| x.join(" ")).collect()
+}
+
+/// The sent message that `draft` repeats, if any (ignoring case and punctuation): the draft
+/// contains it, is most of it, or carries at least half of its word trigrams (a reworded copy).
+/// Sent texts under 20 characters ("ok") are ignored.
+pub fn repeated(draft: &str, sent: &[String]) -> Option<String> {
     let d = plain(draft);
-    sent.iter().map(|s| plain(s)).filter(|s| s.len() >= 20).any(|s| d.contains(&s) || (d.len() >= 20 && s.contains(&d)))
+    let dt = trigrams(&d);
+    sent.iter().find(|raw| {
+        let s = plain(raw);
+        if s.len() < 20 {
+            return false;
+        }
+        if d.contains(&s) || (d.len() >= 20 && s.contains(&d)) {
+            return true;
+        }
+        let st = trigrams(&s);
+        st.len() >= 3 && st.iter().filter(|t| dt.contains(*t)).count() * 2 >= st.len()
+    }).cloned()
+}
+
+/// Whether `draft` repeats one of the messages the user already sent.
+pub fn is_repeat(draft: &str, sent: &[String]) -> bool {
+    repeated(draft, sent).is_some()
 }

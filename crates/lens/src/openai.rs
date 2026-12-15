@@ -71,6 +71,7 @@ pub fn context(s: &FillSettings) -> Value {
         "now": base["now"],
         "in_front": base["in_front"],
         "typing": typing,
+        "you_already_sent": already_sent(&base["in_front"]),
         "related_memory": related_memory(&base["in_front"]),
         "background_other_windows": pages,
         "recent_surfaces": base["recent_surfaces"],
@@ -108,6 +109,20 @@ pub fn post(messages: &[Value], s: &FillSettings) -> Result<(Value, u128), Strin
     Ok((body, t0.elapsed().as_millis()))
 }
 
+/// What the user already sent over the last 3 days that matters here: in this conversation, and
+/// related messages elsewhere (see lens_core::fill::pick_sent).
+fn already_sent(front: &Value) -> Vec<Value> {
+    let (Some(app), Some(title)) = (front["app"].as_str(), front["title"].as_str()) else { return vec![] };
+    let Ok(store) = lens_core::store::Store::open_read_only(&lens_core::config::Paths::database()) else { return vec![] };
+    let now = lens_core::now();
+    let rows: Vec<lens_core::fill::SentMessage> = store.sent_messages(now - 3.0 * 86400.0, 300).unwrap_or_default()
+        .into_iter()
+        .map(|(app, title, at, text)| lens_core::fill::SentMessage { app, title, at, text })
+        .collect();
+    let terms = lens_core::fill::related_terms(&lens_core::digest::clean_title(app, title), front["text"].as_str().unwrap_or(""), 8);
+    lens_core::fill::pick_sent(&rows, app, title, &terms, now)
+}
+
 /// What was said before about the people and topics of the window in front, over the last week:
 /// the context that lets a fill guess at a place the person has not written in yet.
 fn related_memory(front: &Value) -> Vec<Value> {
@@ -132,13 +147,13 @@ pub fn draft(field: &FieldTarget, ctx: &Value, s: &FillSettings) -> Result<Draft
     let messages = build_messages(field, ctx, s);
     let context_chars = messages.iter().map(|m| m["content"].as_str().map_or(0, |c| c.chars().count())).sum();
     let (mut body, mut ms) = post(&messages, s)?;
-    // An empty draft, or one that repeats what was just sent, gets one more try.
-    let sent: Vec<String> = ctx["typing"].as_array().into_iter().flatten()
-        .filter(|t| t["already_sent"] == true)
-        .filter_map(|t| t["after"].as_str().map(str::to_string))
-        .collect();
+    // An empty draft, one that repeats something the user already sent here, or one that copies out
+    // a message sent elsewhere, gets one more try.
+    let sent = lens_core::fill::sent_texts(ctx);
     let first = body["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
-    if let Some(note) = lens_core::fill::retry_note(&first, &sent, &field.value) {
+    let elsewhere = lens_core::fill::elsewhere_texts(ctx);
+    let note = lens_core::fill::retry_note(&first, &sent, &field.value).or_else(|| lens_core::fill::copy_note(&first, &elsewhere, &field.value));
+    if let Some(note) = note {
         let mut again = messages.clone();
         again.push(json!({ "role": "assistant", "content": first }));
         again.push(json!({ "role": "user", "content": note }));
@@ -159,4 +174,18 @@ pub fn draft(field: &FieldTarget, ctx: &Value, s: &FillSettings) -> Result<Draft
         reasoning_tokens: body["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0),
         output_tokens: body["usage"]["completion_tokens"].as_u64().unwrap_or(0),
     })
+}
+
+#[cfg(test)]
+mod live {
+    /// Reads the real Lens database; run by hand with `cargo test -p lens -- --ignored live`.
+    #[test]
+    #[ignore]
+    fn already_sent_reads_the_store() {
+        let front = serde_json::json!({ "app": "Safari", "title": "Board Meeting - Claude", "text": "board meeting notes" });
+        let got = super::already_sent(&front);
+        let here = got.iter().filter(|v| v["where"] == "this conversation").count();
+        eprintln!("already_sent: {} items, {} from this conversation, first when: {}", got.len(), here, got.first().map(|v| v["when"].to_string()).unwrap_or_default());
+        assert!(here > 0, "sent messages in this conversation are found");
+    }
 }

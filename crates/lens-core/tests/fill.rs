@@ -1,4 +1,4 @@
-use lens_core::fill::{build_messages, clean_draft, clean_text, hint_mode, is_repeat, retry_note, related_terms, FieldTarget, FillSettings, Hotkey, Modifier};
+use lens_core::fill::{build_messages, clean_draft, clean_text, copy_note, elsewhere_texts, hint_mode, is_repeat, pick_sent, repeated, retry_note, related_terms, sent_texts, FieldTarget, FillSettings, Hotkey, Modifier, SentMessage};
 use serde_json::json;
 
 fn field(value: &str) -> FieldTarget {
@@ -176,4 +176,80 @@ fn clean_text_keeps_the_whole_draft_for_a_hint() {
 fn an_empty_answer_to_a_hint_is_asked_for_again() {
     assert!(retry_note("", &[], "ask rem about room").is_some());
     assert!(retry_note("Rem, any news on the room?", &[], "ask rem about room").is_none());
+}
+
+
+fn sent(app: &str, title: &str, mins_ago: f64, text: &str) -> SentMessage {
+    SentMessage { app: app.into(), title: title.into(), at: 10_000.0 - mins_ago * 60.0, text: text.into() }
+}
+
+#[test]
+fn sent_messages_from_this_conversation_and_related_ones_elsewhere_are_kept() {
+    let rows = vec![
+        sent("Safari", "(2) Anna Nowak (DM) - Slack", 1.0, "Here are the venue options: Norblina and Powisle."),
+        sent("Safari", "Anna Nowak (DM) - Slack", 600.0, "Morning! Back from the trip."),
+        sent("Safari", "Re: Winter meetup budget - Gmail", 90.0, "The meetup budget is 20,500 PLN in total."),
+        sent("WhatsApp", "Kasia", 120.0, "Dinner Friday at 8?"),
+        sent("Safari", "Ola (DM) - Slack", 5.0, "ok"),
+    ];
+    let terms = vec!["meetup".to_string(), "budget".to_string()];
+    let got = pick_sent(&rows, "Safari", "Anna Nowak (DM) - Slack", &terms, 10_000.0);
+    let texts: Vec<&str> = got.iter().map(|v| v["text"].as_str().unwrap()).collect();
+    assert_eq!(got[0]["where"], "this conversation", "newest from this conversation first: {got:?}");
+    assert!(texts[0].contains("venue options"), "unread count in the title does not split the conversation");
+    assert!(texts.iter().any(|t| t.contains("Back from the trip")), "older messages in the same conversation count too");
+    assert!(texts.iter().any(|t| t.contains("20,500")), "related message in another app is kept");
+    assert!(!texts.iter().any(|t| t.contains("Dinner")), "unrelated, older message elsewhere is left out");
+    assert!(!texts.iter().any(|t| *t == "ok"), "one-word messages are noise");
+    let elsewhere = got.iter().find(|v| v["text"].as_str().unwrap().contains("20,500")).unwrap();
+    assert!(elsewhere["where"].as_str().unwrap().contains("Winter meetup budget"), "says where it was sent: {elsewhere}");
+    assert_eq!(got[0]["when"], "1 min ago");
+}
+
+#[test]
+fn already_sent_goes_into_its_own_block_near_the_field() {
+    let ctx = json!({
+        "in_front": { "title": "Anna", "text": "Anna: venues and budget please" },
+        "typing": [{ "after": "Venues: Norblina and Powisle, both free in January.", "already_sent": true }],
+        "you_already_sent": [{ "where": "this conversation", "when": "1 min ago", "text": "Venues: Norblina and Powisle, both free in January." },
+                             { "where": "Gmail, Re: budget", "when": "2 h ago", "text": "Budget is 20,500 PLN." }],
+    });
+    let msgs = build_messages(&field(""), &ctx, &FillSettings::default());
+    let user = msgs[1]["content"].as_str().unwrap();
+    let block = user.find("ALREADY SENT").expect("labelled block");
+    assert!(block > user.find("OBSERVED CONTEXT").unwrap() && block < user.find("FIELD\n").unwrap(), "between the context and the field");
+    assert_eq!(user.matches("Norblina and Powisle").count(), 2, "listed once in the block, plus once in typing: not duplicated by the JSON");
+    assert!(user.contains("Gmail, Re: budget, 2 h ago"));
+    assert_eq!(sent_texts(&ctx), vec!["Venues: Norblina and Powisle, both free in January.".to_string()],
+        "typing and the block are merged without duplicates; what went out elsewhere may be reused here");
+    assert!(user.contains("IN THIS CONVERSATION") && user.contains("ELSEWHERE"), "two groups: never restate vs reuse in short");
+    let system = msgs[0]["content"].as_str().unwrap();
+    assert!(system.contains("newest message") && system.contains("elsewhere"), "decision rules present");
+}
+
+#[test]
+fn a_paraphrase_of_a_sent_message_counts_as_a_repeat() {
+    let s = vec!["Here are the venue options: Fabryka Norblina (up to 300 people) and Elektrownia Powisle (up to 200).".to_string()];
+    let d = "The venue options are Fabryka Norblina (up to 300 people) and Elektrownia Powisle (up to 200). The budget is 20,500 PLN.";
+    assert!(is_repeat(d, &s), "most of a sent message reappears");
+    assert_eq!(repeated(d, &s).as_deref(), Some(s[0].as_str()));
+    assert!(!is_repeat("The approved budget is 20,500 PLN in total.", &s), "new content is not a repeat");
+    assert!(!is_repeat("Fabryka Norblina holds the date until Friday.", &s), "naming one venue again is fine");
+}
+
+#[test]
+fn copying_a_message_sent_elsewhere_gets_a_shorter_retry() {
+    let ctx = json!({
+        "in_front": { "title": "Anna (DM) - Slack", "text": "Anna: any news on pricing?" },
+        "you_already_sent": [{ "where": "Gmail, Re: demo", "when": "1 h ago", "text": "Hi Anna, for 50 seats you'd be on the Team plan: 15 EUR per seat per month, and annual billing gives 2 months free. Data stays on each Mac. Jenya" },
+                             { "where": "this conversation", "when": "2 h ago", "text": "Morning! I will check the pricing today." }],
+    });
+    let elsewhere = elsewhere_texts(&ctx);
+    assert_eq!(elsewhere.len(), 1, "only messages sent in other places");
+    let copy = "I emailed you: for 50 seats you'd be on the Team plan: 15 EUR per seat per month, and annual billing gives 2 months free. Data stays on each Mac.";
+    assert!(copy_note(copy, &elsewhere, "").is_some(), "most of the earlier message copied out");
+    assert!(copy_note("Sent it by email an hour ago: Team plan, 15 EUR per seat per month.", &elsewhere, "").is_none(), "the key fact plus a pointer is fine");
+    assert!(copy_note(copy, &elsewhere, &"A long document that is continued here. ".repeat(20)).is_none(), "continuations are left alone");
+    let short = vec!["Deck: Partners / 2027 / v3.".to_string()];
+    assert!(copy_note("It is in Partners / 2027 / v3.", &short, "").is_none(), "a short message has to be repeated to answer at all");
 }

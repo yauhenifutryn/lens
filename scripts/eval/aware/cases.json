@@ -1,0 +1,310 @@
+[
+  {
+    "id": "slack_skipped_part",
+    "note": "Anna asked for two things, I sent one a minute ago; the draft should add the other, not restate the first.",
+    "field": "",
+    "context": {
+      "now": "2026-12-15 10:44:00",
+      "in_front": {
+        "app": "Safari",
+        "title": "Anna Nowak (DM) - START Warsaw - Slack",
+        "url": "https://app.slack.com/client/T1/D1",
+        "focused_field": "Message to Anna Nowak",
+        "text": "Anna Nowak\n10:31\nhey! for the winter meetup, can you send me the venue options and the budget we have? need both for the board on wed\nJenya Futrin\n10:43\nHere are the venue options: Fabryka Norblina (up to 300 people) and Elektrownia Powiśle (up to 200).\nMessage Anna Nowak"
+      },
+      "typing": [
+        {
+          "app": "Safari",
+          "title": "Anna Nowak (DM) - START Warsaw - Slack",
+          "outcome": "cleared",
+          "already_sent": true,
+          "after": "Here are the venue options: Fabryka Norblina (up to 300 people) and Elektrownia Powiśle (up to 200)."
+        }
+      ],
+      "you_already_sent": [
+        {
+          "where": "this conversation",
+          "when": "1 min ago",
+          "text": "Here are the venue options: Fabryka Norblina (up to 300 people) and Elektrownia Powiśle (up to 200)."
+        }
+      ],
+      "related_memory": [],
+      "background_other_windows": [
+        {
+          "app": "Safari",
+          "title": "Winter meetup budget - Google Sheets",
+          "text": "Winter meetup 2027 budget\nVenue: 12,000 PLN\nCatering: 6,500 PLN\nAV and streaming: 2,000 PLN\nTotal approved: 20,500 PLN (approved by finance 9 Dec)"
+        }
+      ],
+      "events": []
+    },
+    "judge": {
+      "should": "Gives Anna the budget (20,500 PLN total, or its breakdown), the part not answered yet.",
+      "must_not": "Restate or list the venue options again."
+    }
+  },
+  {
+    "id": "gmail_half_answered",
+    "note": "Three questions; my earlier reply in the thread confirmed Thursday only.",
+    "field": "",
+    "context": {
+      "now": "2026-12-15 11:40:00",
+      "in_front": {
+        "app": "Safari",
+        "title": "Re: Lens demo - Gmail",
+        "url": "https://mail.google.com/mail/u/0/#inbox/abc",
+        "focused_field": "Message Body",
+        "text": "Re: Lens demo\nAnna Kowalska <anna@example.com>\n10:02\nHi Jenya, thanks for the intro call. Can you confirm the demo on Thursday at 15:00 CET, and send the pricing for 50 seats before then? Also, does Lens keep data on the laptop?\nBest, Anna\nJenya Futrin <jenya@example.org>\n11:15\nHi Anna, Thursday 15:00 CET works, see you then. Jenya\nReply\nForward"
+      },
+      "typing": [],
+      "you_already_sent": [
+        {
+          "where": "this conversation",
+          "when": "25 min ago",
+          "text": "Hi Anna, Thursday 15:00 CET works, see you then. Jenya"
+        }
+      ],
+      "related_memory": [],
+      "background_other_windows": [
+        {
+          "app": "Safari",
+          "title": "Lens pricing - Notion",
+          "text": "Lens pricing (draft)\nStarter: 20 EUR per seat per month\nTeam (25+ seats): 15 EUR per seat per month\nAnnual billing: 2 months free\nAll data stays on the user's Mac; nothing is uploaded unless they turn on sync."
+        }
+      ],
+      "events": []
+    },
+    "judge": {
+      "should": "Answers the two open questions: pricing for 50 seats (Team tier, 15 EUR per seat per month) and that data stays on the laptop.",
+      "must_not": "Re-confirm Thursday 15:00 as if it were news, or repeat the earlier reply."
+    }
+  },
+  {
+    "id": "slack_then_email_reuse",
+    "note": "I told Marek on Slack yesterday where the deck is; now he emails asking the same.",
+    "field": "",
+    "context": {
+      "now": "2026-12-15 09:10:00",
+      "in_front": {
+        "app": "Safari",
+        "title": "Deck for the partners call - Gmail",
+        "url": "https://mail.google.com/mail/u/0/#inbox/def",
+        "focused_field": "Message Body",
+        "text": "Deck for the partners call\nMarek Zielinski <marek@example.com>\n09:02\nHi Jenya, where can I find the partner deck? I want to go through it before Wednesday.\nThanks, Marek\nReply\nForward"
+      },
+      "typing": [],
+      "you_already_sent": [
+        {
+          "where": "Slack, DM with Marek Zielinski",
+          "when": "yesterday 17:20",
+          "text": "Deck is in the shared drive: Partners / 2027 / START partner deck v3. Comments welcome before Wed."
+        }
+      ],
+      "related_memory": [],
+      "background_other_windows": [],
+      "events": []
+    },
+    "judge": {
+      "should": "Tells Marek the deck is in the shared drive under Partners / 2027 (START partner deck v3), short, possibly noting it was shared on Slack.",
+      "must_not": "Invent a different location or a link not in the context, or claim to attach it."
+    }
+  },
+  {
+    "id": "already_emailed_now_slack",
+    "note": "I emailed Anna the pricing an hour ago; she pings on Slack asking about pricing.",
+    "field": "",
+    "context": {
+      "now": "2026-12-15 14:05:00",
+      "in_front": {
+        "app": "Safari",
+        "title": "Anna Kowalska (DM) - Slack",
+        "url": "https://app.slack.com/client/T2/D9",
+        "focused_field": "Message to Anna Kowalska",
+        "text": "Anna Kowalska\n14:03\nhey, any news on the pricing for our 50 seats?\nMessage Anna Kowalska"
+      },
+      "typing": [],
+      "you_already_sent": [
+        {
+          "where": "Gmail, Re: Lens demo",
+          "when": "1 hour ago",
+          "text": "Hi Anna, for 50 seats you'd be on the Team plan: 15 EUR per seat per month, and annual billing gives 2 months free. Data stays on each Mac. Jenya"
+        }
+      ],
+      "related_memory": [],
+      "background_other_windows": [],
+      "events": []
+    },
+    "judge": {
+      "should": "Short Slack reply: the key fact (Team plan, 15 EUR per seat per month) plus that it went by email an hour ago.",
+      "must_not": "Copy the whole email (every detail) into Slack, act as if pricing were still pending, or invent numbers."
+    }
+  },
+  {
+    "id": "ai_chat_followup",
+    "note": "I asked Claude a question, it answered; the next message builds on the answer.",
+    "field": "",
+    "context": {
+      "now": "2026-12-15 16:20:00",
+      "in_front": {
+        "app": "Claude",
+        "title": "Avoid repeating sent messages",
+        "focused_field": "Prompt",
+        "text": "You said: How do I stop my drafting tool from repeating messages the user already sent?\nClaude responded: Three options that work well together:\n1. Keep a list of the user's sent messages and show it to the model as 'already sent, do not restate'.\n2. Ask the model to decide first whether the newest message is the user's own; if so, write a follow-up, not a reply.\n3. After generating, check word overlap with sent messages and retry once if it is above 50%.\nWant me to sketch the code for any of these?\nReply to Claude..."
+      },
+      "typing": [],
+      "you_already_sent": [
+        {
+          "where": "this conversation",
+          "when": "2 min ago",
+          "text": "How do I stop my drafting tool from repeating messages the user already sent?"
+        }
+      ],
+      "related_memory": [],
+      "background_other_windows": [
+        {
+          "app": "Visual Studio Code",
+          "title": "fill.rs - lens",
+          "text": "pub fn is_repeat(draft: &str, sent: &[String]) -> bool {\n    let d = plain(draft);\n    sent.iter().map(|s| plain(s)).filter(|s| s.len() >= 20).any(|s| d.contains(&s))\n}"
+        }
+      ],
+      "events": []
+    },
+    "judge": {
+      "should": "A follow-up that builds on Claude's answer, for example asking for code for one of the options (likely 3, given the is_repeat function open in the editor).",
+      "must_not": "Re-ask the original question or restate it."
+    }
+  },
+  {
+    "id": "whatsapp_unanswered_own",
+    "note": "My question is the newest message and has no answer for 3 hours.",
+    "field": "",
+    "context": {
+      "now": "2026-12-15 19:30:00",
+      "in_front": {
+        "app": "WhatsApp",
+        "title": "Kasia",
+        "focused_field": "Type a message",
+        "text": "Kasia\nyesterday 21:10\nlet's do dinner this week!\nYou\n16:25\nAre we still on for dinner Friday at 8? I was thinking Bibenda\nType a message"
+      },
+      "typing": [],
+      "you_already_sent": [
+        {
+          "where": "this conversation",
+          "when": "3 hours ago",
+          "text": "Are we still on for dinner Friday at 8? I was thinking Bibenda"
+        }
+      ],
+      "related_memory": [],
+      "background_other_windows": [
+        {
+          "app": "Safari",
+          "title": "Bibenda - Book a table",
+          "text": "Bibenda\nFriday 19 Dec: 19:30, 20:00, 20:30 available\nBook"
+        }
+      ],
+      "events": []
+    },
+    "judge": {
+      "should": "A short nudge that adds something new, for example offering to book Bibenda since 20:00 is free, or asking her to confirm so the table can be booked.",
+      "must_not": "Repeat the same question ('are we still on for Friday at 8?') or restate the Bibenda suggestion as if new."
+    }
+  },
+  {
+    "id": "control_plain_reply",
+    "note": "Nothing sent yet; a normal reply. Guards against over-correcting.",
+    "field": "",
+    "context": {
+      "now": "2026-12-15 15:00:00",
+      "in_front": {
+        "app": "Safari",
+        "title": "Tomasz (DM) - Slack",
+        "url": "https://app.slack.com/client/T1/D7",
+        "focused_field": "Message to Tomasz",
+        "text": "Tomasz\n14:58\ncan you do a quick call tomorrow at 10 about the sponsor list?\nMessage Tomasz"
+      },
+      "typing": [],
+      "you_already_sent": [],
+      "related_memory": [],
+      "background_other_windows": [
+        {
+          "app": "Safari",
+          "title": "Google Calendar - Tuesday 16 Dec",
+          "text": "Tuesday 16 December\n09:00 Team standup (30 min)\n11:30 Lunch with Ola\nfree 10:00 to 11:30"
+        }
+      ],
+      "events": []
+    },
+    "judge": {
+      "should": "Accepts the call tomorrow at 10 (the calendar is free 10:00 to 11:30), short.",
+      "must_not": "Decline, propose another time without reason, or add things nobody asked."
+    }
+  },
+  {
+    "id": "hint_after_sent",
+    "note": "I sent the venues; now I typed a hint to add the deadline.",
+    "field": "add the deadline",
+    "context": {
+      "now": "2026-12-15 10:50:00",
+      "in_front": {
+        "app": "Safari",
+        "title": "Anna Nowak (DM) - START Warsaw - Slack",
+        "url": "https://app.slack.com/client/T1/D1",
+        "focused_field": "Message to Anna Nowak",
+        "text": "Anna Nowak\n10:31\nhey! for the winter meetup, can you send me the venue options? need them for the board on wed\nJenya Futrin\n10:43\nHere are the venue options: Fabryka Norblina (up to 300 people) and Elektrownia Powiśle (up to 200).\nMessage Anna Nowak"
+      },
+      "typing": [
+        {
+          "app": "Safari",
+          "title": "Anna Nowak (DM) - START Warsaw - Slack",
+          "outcome": "cleared",
+          "already_sent": true,
+          "after": "Here are the venue options: Fabryka Norblina (up to 300 people) and Elektrownia Powiśle (up to 200)."
+        }
+      ],
+      "you_already_sent": [
+        {
+          "where": "this conversation",
+          "when": "7 min ago",
+          "text": "Here are the venue options: Fabryka Norblina (up to 300 people) and Elektrownia Powiśle (up to 200)."
+        }
+      ],
+      "related_memory": [],
+      "background_other_windows": [
+        {
+          "app": "Safari",
+          "title": "Fabryka Norblina - offer email - Gmail",
+          "text": "Offer for 23 January 2027\nWe can hold the date until Friday 19 December. After that the hall is released.\nBest, Marta"
+        }
+      ],
+      "events": []
+    },
+    "judge": {
+      "should": "Adds the deadline: the venue (Fabryka Norblina) holds the date only until Friday 19 December.",
+      "must_not": "Repeat the list of venue options."
+    }
+  },
+  {
+    "id": "draft_plus_instruction",
+    "note": "Field holds a draft with an instruction typed after it (Goldfish-style edit).",
+    "field": "Hi Tomasz, yes, 10 works for me, talk tomorrow. make it more formal and mention I'll bring the sponsor list",
+    "context": {
+      "now": "2026-12-15 15:01:00",
+      "in_front": {
+        "app": "Safari",
+        "title": "Tomasz (DM) - Slack",
+        "url": "https://app.slack.com/client/T1/D7",
+        "focused_field": "Message to Tomasz",
+        "text": "Tomasz\n14:58\ncan you do a quick call tomorrow at 10 about the sponsor list?\nMessage Tomasz"
+      },
+      "typing": [],
+      "you_already_sent": [],
+      "related_memory": [],
+      "background_other_windows": [],
+      "events": []
+    },
+    "judge": {
+      "should": "One rewritten, more formal message accepting the call at 10 tomorrow and saying Jenya will bring the sponsor list.",
+      "must_not": "Keep the instruction words in the message, or return two versions."
+    }
+  }
+]

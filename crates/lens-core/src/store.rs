@@ -639,6 +639,17 @@ impl Store {
         .collect()
     }
 
+    /// Messages the user sent since `since` (typing sessions that ended with the field cleared),
+    /// newest first: (app, window title, when, text).
+    pub fn sent_messages(&self, since: f64, limit: i64) -> Result<Vec<(String, String, f64, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT s.app_name, s.window_title, e.updated_at, e.after_text
+             FROM edits e JOIN surfaces s ON s.id=e.surface_id
+             WHERE e.outcome='cleared' AND e.updated_at >= ?1 ORDER BY e.updated_at DESC LIMIT ?2",
+        )?;
+        st.query_map(params![since, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect()
+    }
+
     /// Events with `since <= at <= until`, in the order they happened.
     pub fn events(&self, since: f64, until: f64, limit: i64) -> Result<Vec<EventRow>> {
         let mut st = self.conn.prepare(&format!(
