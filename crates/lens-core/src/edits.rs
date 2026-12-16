@@ -66,6 +66,13 @@ pub fn continues(earlier: &str, later: &str) -> bool {
     a.split(' ').count() >= 8 && head(&a) == head(&b)
 }
 
+/// Whether a later go in the same field is the same message as an earlier one: it carries the text
+/// on, or the box still held the earlier text when the later go began (so it was never sent then).
+pub fn same_message(earlier_after: &str, later_before: &str, later_after: &str) -> bool {
+    let a = words(earlier_after);
+    continues(earlier_after, later_after) || (!a.is_empty() && words(later_before).contains(&a))
+}
+
 /// A field that takes a message or document text (multi-line, or named like a message box), as
 /// opposed to a form field such as an email, a name or a file name.
 pub fn is_message_field(role: Option<&str>, name: Option<&str>) -> bool {

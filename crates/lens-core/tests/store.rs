@@ -404,6 +404,40 @@ fn a_send_read_twice_is_repaired_to_one() {
 }
 
 #[test]
+fn an_earlier_go_marked_sent_when_the_box_still_held_its_text_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lens.db");
+    let key = "com.anthropic.claudefordesktop|Claude|AXWindow > AXTextArea|Prompt";
+    let seen = |s: &mut Store, id: i64, at: f64| {
+        s.log_event(&NewEvent { at, kind: "typing_end".into(), bundle_id: None, app_name: Some("Claude".into()), surface_id: None,
+            snapshot_id: None, edit_id: Some(id), detail: serde_json::json!({ "outcome": "cleared" }) }).unwrap();
+        s.log_event(&NewEvent { at: at + 40.0, kind: "typing_sent_seen".into(), bundle_id: None, app_name: Some("Claude".into()),
+            surface_id: None, snapshot_id: None, edit_id: Some(id), detail: serde_json::json!({}) }).unwrap();
+    };
+    {
+        let mut s = Store::open(&path).unwrap();
+        // Left unsent, then sent from the box 40 s later; the chat showing it marked the first go too.
+        let first = s.record_edit(&session("a", key, "check how it looks", &[], Outcome::Cleared, 100.0), &claude(), Some("AXTextArea")).unwrap();
+        seen(&mut s, first, 100.0);
+        let mut sent = session("b", key, "check how it looks", &[], Outcome::Cleared, 140.0);
+        sent.before = sent.after.clone();
+        sent.edit_count = 1;
+        sent.started_at = 140.0;
+        s.record_edit(&sent, &claude(), Some("AXTextArea")).unwrap();
+        // A message only ever confirmed by the chat stays sent.
+        let other = s.record_edit(&session("c", key, "a real send", &[], Outcome::Cleared, 3000.0), &claude(), Some("AXTextArea")).unwrap();
+        seen(&mut s, other, 3000.0);
+    }
+    rusqlite::Connection::open(&path).unwrap().execute("DELETE FROM meta WHERE key='repair_superseded_seen_v1'", []).unwrap();
+    let s = Store::open(&path).unwrap();
+    let rows: Vec<(f64, String)> = s.recent_edits(0.0, 10).unwrap().into_iter().map(|e| (e.updated_at, e.outcome)).collect();
+    assert_eq!(rows, vec![(3000.0, "cleared".into()), (140.0, "cleared".into()), (100.0, "blurred".into())]);
+    let evs = s.events(0.0, f64::MAX, 100).unwrap();
+    assert_eq!(evs.iter().filter(|e| e.kind == "typing_sent_seen").count(), 1);
+    assert!(evs.iter().any(|e| e.kind == "typing_end" && e.at == 100.0 && e.detail["outcome"] == "blurred"));
+}
+
+#[test]
 fn typing_in_secret_fields_recorded_before_the_rule_is_never_returned() {
     let (_d, mut s) = temp_store();
     let safari = SurfaceInfo { bundle_id: "com.apple.Safari".into(), app_name: "Safari".into(), window_title: "Login".into(), url: None, is_browser: true, is_private_window: false };

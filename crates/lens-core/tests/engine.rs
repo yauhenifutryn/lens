@@ -449,6 +449,35 @@ fn an_email_reply_typed_in_several_goes_counts_once_when_the_thread_shows_it() {
 }
 
 #[test]
+fn a_message_left_and_then_sent_from_the_box_counts_once() {
+    // Typed, left unsent for a moment, then sent from the same box: the box empties on send and the
+    // chat shows the message. The earlier go must not count as a second send when the chat shows it.
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(chatgpt());
+    r.0.borrow_mut().window = Some(chat(&["What can I help with?"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 100.0), 100.0);
+    e.tick(100.2);
+    type_into(&mut e, &r, composer(), &[(111.0, "check how the"), (112.0, "check how the capture looks today")]);
+    r.0.borrow_mut().field = Some(FieldRead { focus: new_chat_composer(), value: "\n".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, 113.0), 113.0);
+    // Back: the box still holds the text, and Return empties it.
+    r.0.borrow_mut().field = Some(FieldRead { focus: composer(), value: "check how the capture looks today".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, 150.0), 150.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 151.0), 151.0);
+    r.0.borrow_mut().window = Some(chat(&["What can I help with?", "check how the capture looks today"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 152.0), 152.0);
+    e.tick(152.2);
+    e.tick(160.0);
+    let edits = e.store().recent_edits(0.0, 10).unwrap();
+    let sent: Vec<f64> = edits.iter().filter(|x| x.outcome == "cleared").map(|x| x.started_at).collect();
+    assert_eq!(sent.len(), 1, "one send, not two: {edits:?}");
+    assert!(sent[0] >= 150.0, "the send is the go that emptied the box: {edits:?}");
+    let seen = e.store().events(0.0, f64::MAX, 100).unwrap().into_iter().filter(|x| x.kind == "typing_sent_seen").count();
+    assert_eq!(seen, 0);
+}
+
+#[test]
 fn a_one_time_code_is_kept_out_of_typing_and_window_text() {
     let (_d, r, mut e) = setup();
     let code_field = FocusInfo { role: "AXTextField".into(), subrole: None, name: Some("Kod SMS z 15.12.2026".into()), path: "AXWindow > AXWebArea > AXTextField".into() };

@@ -196,6 +196,14 @@ fn a_later_go_carries_on_an_earlier_one_when_it_adds_to_or_edits_it() {
 }
 
 #[test]
+fn text_still_in_the_box_when_typing_resumes_was_not_sent_yet() {
+    use lens_core::edits::same_message;
+    assert!(same_message("test", "test", "test"), "left in the box, then sent unchanged");
+    assert!(same_message("ok thanks", "ok thanks", "ok thanks a lot"));
+    assert!(!same_message("ok thanks", "", "ok thanks"), "typed again into an empty box: a second message");
+}
+
+#[test]
 fn message_boxes_are_told_from_form_fields() {
     use lens_core::edits::is_message_field;
     assert!(is_message_field(Some("AXTextArea"), Some("Prompt")));

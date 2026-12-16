@@ -162,7 +162,7 @@ pub(crate) fn typing_list(edits: &[EditRow], max_chars: usize) -> Vec<Value> {
         if e.outcome != "cleared" && !e.is_search {
             // Newer sessions come first in `edits`.
             if let Some(later) = edits[..i].iter().rev().find(|l| l.field_key == e.field_key && l.started_at > e.started_at
-                && l.started_at - e.updated_at <= 900.0 && lens_core::edits::continues(&e.after, &l.after)) {
+                && l.started_at - e.updated_at <= 900.0 && lens_core::edits::same_message(&e.after, &l.before, &l.after)) {
                 v["replaced_by"] = json!(later.id);
             } else if !lens_core::edits::is_message_field(e.field_role.as_deref(), e.field_name.as_deref()) {
                 v["status"] = json!("form");

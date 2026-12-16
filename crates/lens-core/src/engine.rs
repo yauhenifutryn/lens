@@ -539,6 +539,12 @@ impl<R: Reader> Engine<R> {
                 self.count("typing duplicate send dropped");
                 continue;
             }
+            // Sent from the box after an earlier go in it: the earlier go is part of this send, so it
+            // must not become a second one when the conversation shows the text.
+            if s.outcome == crate::edits::Outcome::Cleared {
+                self.unconfirmed.retain(|(u, _)| !(u.field_key == s.field_key && u.started_at < s.started_at
+                    && crate::edits::same_message(&u.after, &s.before, &s.after)));
+            }
             let Some(edit_id) = self.store_edit(&s) else { continue };
             let Some(meta) = self.sessions.remove(&s.id) else { continue };
             let app = AppInfo { pid: 0, bundle_id: meta.surface.bundle_id.clone(), name: meta.surface.app_name.clone() };
@@ -569,12 +575,12 @@ impl<R: Reader> Engine<R> {
         let pending = std::mem::take(&mut self.unconfirmed);
         // A message typed in several goes (the user left the box and came back) is one message: an
         // earlier go whose text a later go in the same field carries on is never a send of its own.
-        let later: Vec<(String, f64, String)> = pending.iter().map(|(s, _)| (s.field_key.clone(), s.started_at, s.after.clone())).collect();
+        let later: Vec<(String, f64, String, String)> = pending.iter().map(|(s, _)| (s.field_key.clone(), s.started_at, s.before.clone(), s.after.clone())).collect();
         for (mut s, meta) in pending {
             if now - s.updated_at > SEEN_SENT_WINDOW {
                 continue;
             }
-            if later.iter().any(|(k, t, after)| *k == s.field_key && *t > s.started_at && crate::edits::continues(&s.after, after)) {
+            if later.iter().any(|(k, t, before, after)| *k == s.field_key && *t > s.started_at && crate::edits::same_message(&s.after, before, after)) {
                 continue;
             }
             let text = words(&s.after);

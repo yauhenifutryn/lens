@@ -361,6 +361,7 @@ impl Store {
         }
         self.repair_gmail_sends()?;
         self.repair_duplicate_sends()?;
+        self.repair_superseded_seen()?;
         const KEY: &str = "repair_newline_sends_v1";
         let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
         if done.is_some() {
@@ -496,6 +497,36 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         for &id in &ids {
             Self::drop_edit_id(&tx, id)?;
+        }
+        tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   params![KEY, ids.len().to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One-time repair (2026-12-16): a go left unsent and then sent unchanged from the same box was
+    /// also marked sent when the chat showed the text. The box still held its text, so it was not.
+    fn repair_superseded_seen(&self) -> Result<()> {
+        const KEY: &str = "repair_superseded_seen_v1";
+        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT e.id, e.after_text, l.before_text, l.after_text FROM edits e JOIN edits l
+               ON l.field_key=e.field_key AND l.outcome='cleared' AND l.started_at > e.started_at
+              AND l.started_at - e.updated_at <= 900
+             WHERE e.outcome='cleared' AND EXISTS (SELECT 1 FROM events v WHERE v.edit_id=e.id AND v.kind='typing_sent_seen')",
+        )?;
+        let pairs: Vec<(i64, String, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_>>()?;
+        drop(st);
+        let mut ids: Vec<i64> = pairs.into_iter().filter(|(_, a, lb, la)| crate::edits::same_message(a, lb, la)).map(|p| p.0).collect();
+        ids.dedup();
+        let tx = self.conn.unchecked_transaction()?;
+        for &id in &ids {
+            tx.execute("UPDATE edits SET outcome='blurred' WHERE id=?1", [id])?;
+            tx.execute("DELETE FROM events WHERE edit_id=?1 AND kind='typing_sent_seen'", [id])?;
+            tx.execute("UPDATE events SET detail=json_set(detail, '$.outcome', 'blurred') WHERE edit_id=?1 AND kind='typing_end'", [id])?;
         }
         tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                    params![KEY, ids.len().to_string()])?;
