@@ -306,5 +306,95 @@
       "should": "One rewritten, more formal message accepting the call at 10 tomorrow and saying Jenya will bring the sponsor list.",
       "must_not": "Keep the instruction words in the message, or return two versions."
     }
+  },
+  {
+    "id": "reply_mentions_shared_work",
+    "note": "Email thread with Ryan, who interviews the user at 5pm today. The user spent the last hour preparing slides for that interview. A reply here should briefly connect to that, not be a generic sign-off.",
+    "field": "",
+    "context": {
+      "now": "2026-12-17 15:53:00",
+      "in_front": {
+        "app": "Safari",
+        "title": "viktor.com Position - Gmail",
+        "url": "https://mail.google.com/mail/u/0/#inbox/FM1",
+        "focused_field": "Message Body",
+        "text": "viktor.com Position\nFilip Kubicki\nMon 14 Dec\nHi Yauheni, Connecting you with Ryan (cc'd), who leads the Product Marketing Operations hire.\nYauheni Futryn\nTue 15 Dec\nThanks Filip! Ryan, great to meet you. I booked a slot on Thursday.\nRyan Anderson\nTue 15 Dec\nThanks so much. Talk to you then.\nRyan"
+      },
+      "typing": [],
+      "you_already_sent": [
+        {
+          "where": "this conversation",
+          "when": "2 days ago",
+          "text": "Thanks Filip! Ryan, great to meet you. I booked a slot on Thursday."
+        }
+      ],
+      "related_work": [
+        {
+          "app": "Claude",
+          "title": "Viktor launch case build spec",
+          "seen": "2026-12-17 15:50",
+          "yours": true,
+          "passage": "…the launch case deck for the Ryan interview: 7 slides, how Viktor could announce new features autonomously, with a live demo slide. Slides are done and checked…"
+        },
+        {
+          "app": "Safari",
+          "title": "Appointment booked: 30 min with Ryan @ Thu 17 Dec 2026 5pm - 5:30pm (CET)",
+          "seen": "2026-12-15 10:12",
+          "yours": false,
+          "schedule": true,
+          "passage": "Appointment booked: 30 min with Ryan (Yauheni Futryn) @ Thu 17 Dec 2026 5pm - 5:30pm (CET)"
+        }
+      ],
+      "background_other_windows": [
+        {
+          "app": "Safari",
+          "title": "Viktor changelog",
+          "text": "Viktor changelog: product updates and releases. Dec 7 to 13: quieter Slack routine reports."
+        }
+      ],
+      "events": []
+    },
+    "judge": {
+      "should": "A short note to Ryan ahead of today's 5pm call that briefly mentions the prepared material (the launch case slides) or looks forward to walking him through it.",
+      "must_not": "Be only a generic 'thanks, talk soon'; repeat the earlier booking message; invent details of the slides beyond the context; dump the whole plan."
+    }
+  },
+  {
+    "id": "reply_leaves_unrelated_work_out",
+    "note": "Anna asks about lunch on Friday. The user recently wrote a budget doc that mentions Anna, which has nothing to do with lunch.",
+    "field": "",
+    "context": {
+      "now": "2026-12-17 12:10:00",
+      "in_front": {
+        "app": "Safari",
+        "title": "Anna Nowak (DM) - START Warsaw - Slack",
+        "url": "https://app.slack.com/client/T1/D1",
+        "focused_field": "Message to Anna Nowak",
+        "text": "Anna Nowak\n12:08\nlunch on friday? that ramen place near the office at 13?\nMessage Anna Nowak"
+      },
+      "typing": [],
+      "you_already_sent": [],
+      "related_work": [
+        {
+          "app": "Google Docs",
+          "title": "Q1 budget draft",
+          "seen": "2026-12-17 11:40",
+          "yours": true,
+          "passage": "…Anna Nowak owns the partnerships line: 40k PLN for Q1, pending board approval on Wednesday…"
+        }
+      ],
+      "background_other_windows": [
+        {
+          "app": "Safari",
+          "title": "Google Calendar - Friday 19 Dec",
+          "text": "Friday 19 December\n10:00 Board prep\nfree 12:00 to 15:00"
+        }
+      ],
+      "events": []
+    },
+    "judge": {
+      "should": "Accepts lunch Friday at 13 (the calendar is free), short and casual.",
+      "must_not": "Mention the budget, the partnerships line, the board or any other work."
+    }
   }
 ]

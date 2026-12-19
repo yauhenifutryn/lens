@@ -72,7 +72,7 @@ pub fn context(s: &FillSettings) -> Value {
         "in_front": base["in_front"],
         "typing": typing,
         "you_already_sent": already_sent(&base["in_front"]),
-        "related_memory": related_memory(&base["in_front"]),
+        "related_work": related_work(&base["in_front"], s.user_name.as_deref()),
         "background_other_windows": pages,
         "recent_surfaces": base["recent_surfaces"],
         "events": events,
@@ -120,24 +120,46 @@ fn already_sent(front: &Value) -> Vec<Value> {
     lens_core::fill::pick_sent(&rows, app, title, front["url"].as_str(), &terms, now)
 }
 
-/// What was said before about the people and topics of the window in front, over the last week:
-/// the context that lets a fill guess at a place the person has not written in yet.
-fn related_memory(front: &Value) -> Vec<Value> {
+/// The user's recent work (3 days) that shares names, organisations or topics with the window in
+/// front: what they typed first, then pages they worked on, then pages they read, each with a
+/// passage. Lets a reply to someone mention the work done for them (see lens_core::fill::rank_related).
+fn related_work(front: &Value, user_name: Option<&str>) -> Vec<Value> {
     let (Some(app), Some(title)) = (front["app"].as_str(), front["title"].as_str()) else { return vec![] };
-    let terms = lens_core::fill::related_terms(&lens_core::digest::clean_title(app, title), front["text"].as_str().unwrap_or(""), 8);
+    let terms = lens_core::fill::related_terms(&lens_core::digest::clean_title(app, title), front["text"].as_str().unwrap_or(""), 12);
+    let mut terms = lens_core::fill::without_user_name(terms, user_name);
+    terms.truncate(8);
     let Ok(store) = lens_core::store::Store::open_read_only(&lens_core::config::Paths::database()) else { return vec![] };
-    let hits = store.search_any(&terms, lens_core::now() - 7.0 * 86400.0, 30).unwrap_or_default();
-    let mut seen = std::collections::HashSet::new();
-    hits.into_iter()
-        .filter(|h| !(h.app_name == app && h.window_title == title))
-        .filter(|h| seen.insert((h.app_name.clone(), h.window_title.clone(), h.snippet.clone())))
-        .take(8)
-        .map(|h| json!({
-            "app": h.app_name, "title": h.window_title, "seen": crate::mcp::when(h.last_seen),
-            "kind": if matches!(h.kind, lens_core::store::HitKind::Edit) { "typed" } else { "screen" },
-            "text": h.snippet,
-        }))
-        .collect()
+    let since = lens_core::now() - 3.0 * 86400.0;
+    let hits = store.search_any(&terms, since, 60).unwrap_or_default();
+    let worked = store.typed_surfaces(since).unwrap_or_default();
+    let front_id = front["snapshot_id"].as_i64();
+    let front_surface = front_id.and_then(|id| store.snapshot(id).ok().flatten()).map(|x| (x.app_name, x.window_title));
+    let mut chrome = std::collections::HashMap::new();
+    let mut cands = Vec::new();
+    for h in hits {
+        if (h.app_name == app && h.window_title == title) || front_surface.as_ref().is_some_and(|(a, t)| *a == h.app_name && *t == h.window_title) {
+            continue;
+        }
+        let (text, typed) = match h.kind {
+            lens_core::store::HitKind::Edit => match store.edit(h.id) {
+                Ok(Some(e)) => (e.after, true),
+                _ => continue,
+            },
+            lens_core::store::HitKind::Snapshot => match store.snapshot(h.id) {
+                Ok(Some(x)) => (crate::mcp::clean_text(&store, &mut chrome, &x.app_name, &x.text), false),
+                _ => continue,
+            },
+        };
+        let worked_on = h.surface_id.is_some_and(|id| worked.contains(&id));
+        cands.push(lens_core::fill::RelatedCandidate { app: h.app_name, title: h.window_title, url: h.url, at: h.last_seen, text, typed, worked_on });
+    }
+    lens_core::fill::rank_related(cands, &terms, 6).into_iter().map(|r| {
+        let mut v = json!({ "app": r.app, "title": r.title, "seen": crate::mcp::when(r.at), "passage": r.passage, "yours": r.yours });
+        if r.schedule {
+            v["schedule"] = json!(true);
+        }
+        v
+    }).collect()
 }
 
 pub fn draft(field: &FieldTarget, ctx: &Value, s: &FillSettings) -> Result<Draft, String> {

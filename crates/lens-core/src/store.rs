@@ -1164,19 +1164,19 @@ impl Store {
         let q = q.join(" OR ");
         let hit = |kind: HitKind| {
             move |r: &Row| -> rusqlite::Result<SearchHit> {
-                Ok(SearchHit { kind, id: r.get(0)?, app_name: r.get(1)?, window_title: r.get(2)?, url: r.get(3)?, last_seen: r.get(4)?, snippet: r.get(5)?, rank: r.get(6)?, text: None, outcome: None, first_seen: r.get(4)?, matched: "some_words".into(), versions: 1, surface_id: None })
+                Ok(SearchHit { kind, id: r.get(0)?, app_name: r.get(1)?, window_title: r.get(2)?, url: r.get(3)?, last_seen: r.get(4)?, snippet: r.get(5)?, rank: r.get(6)?, text: None, outcome: None, first_seen: r.get(4)?, matched: "some_words".into(), versions: 1, surface_id: r.get(7)? })
             }
         };
         let mut st = self.conn.prepare(
             "SELECT n.id, s.app_name, s.window_title, s.url, n.last_seen_at,
-               snippet(snapshots_fts, 0, '[', ']', '…', 40), bm25(snapshots_fts, 1.0, 2.0, 1.0, 1.0) AS rank
+               snippet(snapshots_fts, 0, '[', ']', '…', 40), bm25(snapshots_fts, 1.0, 2.0, 1.0, 1.0) AS rank, n.surface_id
              FROM snapshots_fts JOIN snapshots n ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
              WHERE snapshots_fts MATCH ?1 AND n.last_seen_at >= ?2 ORDER BY rank LIMIT ?3",
         )?;
         let mut hits: Vec<SearchHit> = st.query_map(params![q, since, limit], hit(HitKind::Snapshot))?.collect::<Result<_>>()?;
         let mut st = self.conn.prepare(
             "SELECT e.id, s.app_name, s.window_title, s.url, e.updated_at,
-               snippet(edits_fts, 0, '[', ']', '…', 40), bm25(edits_fts) AS rank
+               snippet(edits_fts, 0, '[', ']', '…', 40), bm25(edits_fts) AS rank, e.surface_id
              FROM edits_fts JOIN edits e ON e.id=edits_fts.rowid JOIN surfaces s ON s.id=e.surface_id
              WHERE edits_fts MATCH ?1 AND e.updated_at >= ?2 ORDER BY rank LIMIT ?3",
         )?;
@@ -1185,6 +1185,17 @@ impl Store {
         hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
         hits.truncate(limit.max(0) as usize);
         Ok(hits)
+    }
+
+    /// Pages (surfaces) the user typed on since `since`: documents and chats they worked in.
+    pub fn typed_surfaces(&self, since: f64) -> Result<std::collections::HashSet<i64>> {
+        // Messages and document text only: three or more words, not in a search or address box.
+        let mut st = self.conn.prepare("SELECT surface_id, field_key, after_text, deleted_fragments FROM edits WHERE updated_at >= ?1")?;
+        let rows: Vec<(i64, String, String, String)> = st.query_map([since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_>>()?;
+        Ok(rows.into_iter()
+            .filter(|(_, key, after, frags)| !crate::edits::is_search_field(key) && !secret_key(key)
+                && (after.split_whitespace().count() >= 3 || frags.split_whitespace().count() >= 3))
+            .map(|r| r.0).collect())
     }
 
     /// Full-text search over window text and typing, best matches first.

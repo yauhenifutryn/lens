@@ -151,14 +151,17 @@ pub struct FieldTarget {
 
 const SYSTEM: &str = "You write the text the user is about to type into a text field on their computer, so they only \
 have to review it and send. You get what they just saw and did, captured from their screen: the window in front, pages \
-read before, related memory from the last days (matching the people and topics in front), what they typed (entries \
-marked already_sent were sent), and recent events. Then the field (app, window, field name) and its current text with \
+read before, related work from the last days (the user's own work with the people and topics in front), what they \
+typed (entries marked already_sent were sent), and recent events. Then the field (app, window, field name) and its current text with \
 the cursor at the end.\n\
 First work out what they most likely want to write here. The window in front is the conversation or document this \
 field belongs to, and its end holds the newest messages: if someone (a person or an AI assistant) just wrote to the \
-user there, the draft is their reply to that newest message. Other windows read before (background_other_windows) and related memory are background: use \
-them for facts and names, but do not make them the topic unless the thread in front is about them or the field's text \
-points to them. Otherwise use what is pending in this thread or document: open questions, to-dos, plans. Then write \
+user there, the draft is their reply to that newest message. Other windows read before (background_other_windows) are \
+background: use them for facts and names, but do not make them the topic unless the thread in front is about them or the \
+field's text points to them. related_work is the user's recent work that shares people, organisations or topics with \
+the thread in front (yours: true means they wrote or worked on it): when replying to a person, mention that shared work \
+briefly where it fits naturally (material they prepared for them, an upcoming call; items with schedule: true hold a \
+date or time you may use). Leave unrelated work out. Otherwise use what is pending in this thread or document: open questions, to-dos, plans. Then write \
 your best guess as a complete, specific draft in their voice, even when they have typed nothing yet.\n\
 Rules:\n\
 - Use only facts present in the context; never invent names, numbers, dates, prices or facts.\n\
@@ -202,7 +205,7 @@ pub fn build_messages(field: &FieldTarget, context: &Value, s: &FillSettings) ->
     if let Some(o) = rest.as_object_mut() {
         o.remove("you_already_sent");
     }
-    let ctx = clip(&serde_json::to_string(&rest).unwrap_or_default(), s.max_context_chars);
+    let ctx = fit_context(&rest, s.max_context_chars);
     let sent = sent_block(context);
     // The field and the instruction go last: models follow the end of the prompt most closely.
     let user = format!(
@@ -221,7 +224,7 @@ pub fn build_messages(field: &FieldTarget, context: &Value, s: &FillSettings) ->
         field.role,
         clip(&field.value, 4000),
         if field.value.trim().is_empty() {
-            "The field is empty: write the most likely message the user wants to put here, as a complete draft. By default that is their reply to the newest message at the end of the window in front; other windows are background."
+            "The field is empty: write the most likely message the user wants to put here, as a complete draft. By default that is their reply to the newest message at the end of the window in front; other windows are background. If related_work shows something the user did for or with the people here (marked yours), a reply to them should mention it briefly, in its own words and no further than the context says."
         } else if hint_mode(&field.value) {
             "The field text above is the user's hint, typed before asking. If it reads as the start of the message, keep it word for word and finish the message. If it is keywords, notes or an instruction to you, write the full message it points to, using the context, and leave the hint words out unless they belong in the message. Return the complete text the field should contain: it replaces what is there now."
         } else {
@@ -281,6 +284,7 @@ pub fn clean_text(raw: &str) -> String {
 }
 
 const STOPWORDS: &[&str] = &[
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
     "the", "and", "for", "you", "your", "with", "that", "this", "are", "was", "were", "have", "has", "had", "not", "but",
     "from", "they", "them", "their", "there", "what", "when", "where", "which", "who", "will", "would", "can", "could",
     "should", "about", "into", "out", "all", "any", "each", "our", "ours", "its", "it's", "also", "just", "than", "then",
@@ -529,4 +533,174 @@ pub fn repeated(draft: &str, sent: &[String]) -> Option<String> {
 /// Whether `draft` repeats one of the messages the user already sent.
 pub fn is_repeat(draft: &str, sent: &[String]) -> bool {
     repeated(draft, sent).is_some()
+}
+
+/// Share of the context budget each section may claim; room a section does not need goes to the
+/// others. Keys not listed are kept whole (they are small: the time, ids).
+const SECTION_WEIGHTS: &[(&str, f64)] = &[
+    ("in_front", 0.40), ("related_work", 0.18), ("background_other_windows", 0.14), ("typing", 0.10),
+    ("events", 0.08), ("recent_surfaces", 0.05), ("related_memory", 0.05),
+];
+
+/// The context as JSON in about `max` characters, each section within its share (see
+/// SECTION_WEIGHTS) instead of one cut from the end: a long thread in front keeps its newest
+/// messages and does not push related work out.
+pub fn fit_context(ctx: &Value, max: usize) -> String {
+    let Some(obj) = ctx.as_object() else { return clip(&ctx.to_string(), max) };
+    let size = |v: &Value| v.to_string().chars().count();
+    let weight = |k: &str| SECTION_WEIGHTS.iter().find(|(n, _)| *n == k).map(|(_, w)| *w);
+    let fixed: usize = obj.iter().filter(|(k, _)| weight(k).is_none()).map(|(k, v)| size(v) + k.len() + 4).sum();
+    let budget = max.saturating_sub(fixed);
+    // Water-fill: sections under their share keep everything; the rest split what is left by weight.
+    let mut alloc: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut open: Vec<(&str, usize, f64)> = obj.iter().filter_map(|(k, v)| weight(k).map(|w| (k.as_str(), size(v), w))).collect();
+    let mut left = budget;
+    loop {
+        let total_w: f64 = open.iter().map(|(_, _, w)| w).sum();
+        let (fits, over): (Vec<_>, Vec<_>) = open.iter().partition(|(_, n, w)| (*n as f64) <= left as f64 * w / total_w);
+        if fits.is_empty() {
+            for (k, _, w) in &over {
+                alloc.insert(k, (left as f64 * w / total_w) as usize);
+            }
+            break;
+        }
+        for (k, n, _) in &fits {
+            alloc.insert(k, *n);
+            left = left.saturating_sub(*n);
+        }
+        open = over;
+        if open.is_empty() {
+            break;
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        let v = match alloc.get(k.as_str()) {
+            Some(&room) if size(v) > room => shrink(k, v, room),
+            _ => v.clone(),
+        };
+        out.insert(k.clone(), v);
+    }
+    Value::Object(out).to_string()
+}
+
+/// Cuts one section to about `room` characters: a text keeps its head and newest tail; a list
+/// keeps its first items (its last, for events, which run oldest to newest), each clipped to fit.
+fn shrink(key: &str, v: &Value, room: usize) -> Value {
+    let size = |v: &Value| v.to_string().chars().count();
+    match v {
+        Value::Object(o) => {
+            let mut o = o.clone();
+            if let Some(t) = o.get("text").and_then(Value::as_str).map(str::to_string) {
+                let rest = size(&Value::Object(o.clone())) - t.chars().count();
+                let r = room.saturating_sub(rest + 16);
+                o.insert("text".into(), json!(crate::visits::head_tail(&t, r / 4, r - r / 4)));
+            }
+            Value::Object(o)
+        }
+        Value::Array(items) => {
+            let mut items: Vec<Value> = items.clone();
+            if key == "events" {
+                items.reverse();
+            }
+            let mut kept = Vec::new();
+            let mut used = 2;
+            for it in items {
+                let per = (room / 3).max(300);
+                let it = if size(&it) > per { clip_item(&it, per) } else { it };
+                if used + size(&it) + 1 > room {
+                    break;
+                }
+                used += size(&it) + 1;
+                kept.push(it);
+            }
+            if key == "events" {
+                kept.reverse();
+            }
+            Value::Array(kept)
+        }
+        Value::String(t) => json!(clip(t, room)),
+        _ => v.clone(),
+    }
+}
+
+fn clip_item(v: &Value, room: usize) -> Value {
+    let Some(o) = v.as_object() else { return json!(clip(&v.to_string(), room)) };
+    let mut o = o.clone();
+    for f in ["text", "passage", "after", "latest_text"] {
+        if let Some(t) = o.get(f).and_then(Value::as_str).map(str::to_string) {
+            o.insert(f.into(), json!(clip(&t, room.saturating_sub(200))));
+        }
+    }
+    Value::Object(o)
+}
+
+/// Something the user saw or typed recently, offered as related work for a fill.
+#[derive(Debug, Clone)]
+pub struct RelatedCandidate {
+    pub app: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub at: f64,
+    pub text: String,
+    /// The user typed this text.
+    pub typed: bool,
+    /// The user typed on this page (wrote in this document or chat).
+    pub worked_on: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RelatedItem {
+    pub app: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub at: f64,
+    pub passage: String,
+    /// The user wrote or worked on it.
+    pub yours: bool,
+    /// How many of the place-in-front's names and topics it shares.
+    pub shared: usize,
+    /// It holds a date or time with a meeting word: a fact the draft may use.
+    pub schedule: bool,
+}
+
+/// The `n` candidates most related to the place in front: sharing at least two of its names and
+/// topics (one, when it has only one or two), the user's own text first, then pages they worked
+/// on, then the most shared; one per page, each with its passage around the shared words.
+pub fn rank_related(cands: Vec<RelatedCandidate>, terms: &[String], n: usize) -> Vec<RelatedItem> {
+    let stems = crate::visits::query_stems(&terms.join(" "));
+    let need = if stems.len() >= 3 { 2 } else { 1 };
+    let mut scored: Vec<(i32, RelatedCandidate, usize)> = cands.into_iter().filter_map(|c| {
+        let words: std::collections::HashSet<String> = crate::visits::fold(&c.text).split(|ch: char| !ch.is_alphanumeric())
+            .filter(|w| !w.is_empty()).map(str::to_string).collect();
+        let shared = stems.iter().filter(|(s, prefix)| words.iter().any(|w| if *prefix { w.starts_with(s.as_str()) } else { w == s })).count();
+        (shared >= need).then(|| (shared as i32 * 2 + i32::from(c.typed) * 5 + i32::from(c.worked_on) * 2, c, shared))
+    }).collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.at.total_cmp(&a.1.at)));
+    let mut seen = std::collections::HashSet::new();
+    let query = terms.join(" ");
+    scored.into_iter().filter(|(_, c, _)| seen.insert((c.app.clone(), c.title.clone()))).take(n).map(|(_, c, shared)| {
+        let passage = crate::visits::passage(&c.text, &query, 450).unwrap_or_else(|| clip(&c.text, 450));
+        RelatedItem { schedule: mentions_schedule(&passage), app: c.app, title: c.title, url: c.url, at: c.at, passage, yours: c.typed || c.worked_on, shared }
+    }).collect()
+}
+
+/// Whether text holds a clock time together with a meeting or day word ("booked Thu 17 Dec, 5:00pm",
+/// "spotkanie jutro o 14:30").
+pub fn mentions_schedule(text: &str) -> bool {
+    use std::sync::OnceLock;
+    static TIME: OnceLock<regex::Regex> = OnceLock::new();
+    static WORD: OnceLock<regex::Regex> = OnceLock::new();
+    let time = TIME.get_or_init(|| regex::Regex::new(r"(?i)\b(([01]?\d|2[0-3])[:.][0-5]\d|(1[0-2]|0?[1-9])(:[0-5]\d)?\s?(am|pm))\b").unwrap());
+    let word = WORD.get_or_init(|| regex::Regex::new(
+        r"(?i)\b(meeting|call|interview|booked|scheduled|calendar|invite|invitation|appointment|webinar|event|today|tomorrow|tonight|mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday|spotkanie|rozmowa|termin|jutro|dzis|dzisiaj|poniedzialek|wtorek|sroda|czwartek|piatek|sobota|niedziela)\b").unwrap());
+    let folded = crate::visits::fold(text);
+    time.is_match(&folded) && word.is_match(&folded)
+}
+
+/// Drops the user's own name from a place's names and topics: it is on everything they wrote.
+pub fn without_user_name(terms: Vec<String>, user_name: Option<&str>) -> Vec<String> {
+    let parts: Vec<String> = user_name.unwrap_or("").split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3).map(crate::visits::fold).collect();
+    terms.into_iter().filter(|t| !parts.contains(&crate::visits::fold(t))).collect()
 }

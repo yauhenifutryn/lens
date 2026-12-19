@@ -285,3 +285,62 @@ fn messages_from_other_chats_in_the_same_app_are_not_this_conversation() {
     assert_eq!(here, vec!["Draft a polite email to the immigration office"]);
     assert!(got.iter().any(|v| v["where"] == "ChatGPT, Board notes"), "the other chat is elsewhere: {got:?}");
 }
+
+#[test]
+fn a_long_thread_in_front_does_not_crowd_out_related_work() {
+    let chat: String = (0..2000).map(|i| format!("old message {i}\n")).collect::<String>() + "Ryan: looking forward to our call today!";
+    let ctx = json!({
+        "now": "2026-12-17 15:53",
+        "in_front": { "app": "Safari", "title": "viktor.com Position - Gmail", "text": chat },
+        "typing": [],
+        "related_work": [{ "app": "Claude", "title": "Viktor launch case build spec", "passage": "slides for the Ryan interview are ready", "yours": true }],
+        "background_other_windows": [{ "app": "Safari", "title": "News", "text": "n".repeat(5000) }],
+        "events": (0..50).map(|i| json!({ "kind": "snapshot", "n": i })).collect::<Vec<_>>(),
+    });
+    let s = FillSettings { max_context_chars: 12_000, ..FillSettings::default() };
+    let user = build_messages(&field(""), &ctx, &s)[1]["content"].as_str().unwrap().to_string();
+    assert!(user.contains("slides for the Ryan interview are ready"), "related work survives the cap");
+    assert!(user.contains("looking forward to our call today"), "the newest message in front survives");
+    assert!(user.chars().count() < 14_500, "{}", user.chars().count());
+}
+
+#[test]
+fn related_work_ranks_the_users_own_work_on_shared_names_first() {
+    use lens_core::fill::{rank_related, RelatedCandidate};
+    let c = |title: &str, text: &str, typed: bool, worked_on: bool| RelatedCandidate {
+        app: "Claude".into(), title: title.into(), url: None, at: 100.0, text: text.into(), typed, worked_on };
+    let terms: Vec<String> = ["ryan", "viktor", "position", "interview"].iter().map(|t| t.to_string()).collect();
+    let got = rank_related(vec![
+        c("News", "viktor posted a new position on the careers page", false, false),
+        c("Launch case", "Slides for the Viktor interview with Ryan: launch case", false, true),
+        c("Groceries", "milk bread interview", true, false),
+        c("Notes", "I prepared the slides for Ryan at Viktor", true, false),
+    ], &terms, 3);
+    let titles: Vec<&str> = got.iter().map(|r| r.title.as_str()).collect();
+    assert_eq!(titles, vec!["Notes", "Launch case", "News"], "one shared word is not related; the user's own text first");
+    assert!(got[0].passage.contains("prepared the slides"));
+}
+
+#[test]
+fn schedules_in_text_are_recognised() {
+    use lens_core::fill::mentions_schedule;
+    assert!(mentions_schedule("Meeting booked: Thu 17 Dec, 5:00pm with Ryan Anderson"));
+    assert!(mentions_schedule("Spotkanie jutro o 14:30"));
+    assert!(mentions_schedule("Your interview is in the calendar for Thursday 17:00"));
+    assert!(!mentions_schedule("The invoice total was 3901 PLN"));
+    assert!(!mentions_schedule("call me maybe"));
+}
+
+#[test]
+fn the_prompt_allows_a_brief_mention_of_shared_work_but_not_unrelated_background() {
+    let system = build_messages(&field(""), &json!({}), &FillSettings::default())[0]["content"].as_str().unwrap().to_string();
+    assert!(system.contains("related_work"));
+    assert!(system.contains("unrelated"));
+}
+
+#[test]
+fn the_users_own_name_is_not_a_shared_topic() {
+    use lens_core::fill::without_user_name;
+    let terms: Vec<String> = ["yauheni", "ryan", "futryn", "viktor"].iter().map(|t| t.to_string()).collect();
+    assert_eq!(without_user_name(terms, Some("Yauheni Futryn (Jenya)")), vec!["ryan".to_string(), "viktor".to_string()]);
+}
