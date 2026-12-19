@@ -40,8 +40,9 @@ about a document: search_memory, then get_snapshot on the best hit with around= 
 carries a status: 'sent' means the message left the box (the field emptied, or the text then appeared in the \
 conversation); 'not sent' means it was left in the field or abandoned. Call something sent only when its status is \
 sent.\n\nRules: times are local. Passages, snippets and summaries are partial: they show where the answer is. \
-Before answering with exact wording, numbers, names or what was sent, open get_snapshot on the best hit (around= \
-the same words keeps it short) and cite snapshot ids. If Lens has nothing, say so instead of guessing. If the user asks whether Lens \
+Before answering with exact wording, numbers, names or what was sent, read the full text: the top two search hits \
+already carry it (`context`: the page's lines around your words, as get_snapshot around= gives them; or the whole \
+typed text); for any other hit open get_snapshot. Cite snapshot ids. If Lens has nothing, say so instead of guessing. If the user asks whether Lens \
 works, call current_context and attention and report exactly what came back, including empty results and errors.";
 
 pub(crate) fn when(t: f64) -> String {
@@ -531,10 +532,11 @@ actually on screen; reading the session beats searching when you know the time a
     #[tool(description = "Search the user's own screen history in Lens (everything they saw or typed on their Mac, all history) for a topic, person, phrase, page or message. \
 Matching is forgiving: every word first, then other forms of the words, then most of the words (each hit's `matched` says which). \
 One hit per page or window: `versions` is how many snapshots of it matched, and first_seen/last_seen span them. \
-Every hit has a `passage`: the page's own text where the query words are densest (longer for the top 3), enough to \
-pick the right hit. Narrow with app, domain, since, until; sort='newest' for the latest mention. Typing hits (kind edit) \
-give the typed text and status (sent or not sent). Before quoting details, open get_snapshot on the best hit with \
-around= the same words.")]
+The top two hits come opened: `context` holds the lines around the query words from the page's full stored text \
+(what get_snapshot with around= returns), and typed hits their whole text; answer from those without another call. \
+Other hits have a `passage` (where the query words are densest) to pick from; open get_snapshot on one before quoting \
+it. Narrow with app, domain, since, until; sort='newest' for the latest mention. Typing hits (kind edit) give the typed \
+text and status (sent or not sent).")]
     fn search_memory(&self, Parameters(a): Parameters<SearchArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("search_memory", t0, (|| {
@@ -566,9 +568,21 @@ around= the same words.")]
                     v["status"] = json!(status(o));
                     v["typed"] = json!(h.text);
                     if let Ok(Some(full)) = s.edit(h.id) && full.after.chars().count() > 600 {
-                        v["chars"] = json!(full.after.chars().count());
-                        v["clipped"] = json!("open get_snapshot edit_ids for the full text");
+                        if rank < 2 {
+                            // The top typed hits whole (up to 3000), as get_snapshot edit_ids would give them.
+                            v["typed"] = json!(clip(&full.after, 3000));
+                        }
+                        if full.after.chars().count() > 3000 || rank >= 2 {
+                            v["chars"] = json!(full.after.chars().count());
+                            v["clipped"] = json!("open get_snapshot edit_ids for the full text");
+                        }
                     }
+                } else if rank < 2 && let Ok(Some(x)) = s.snapshot(h.id)
+                    && let Some(ctx) = lens_core::visits::around(&x.text, &a.query, 8)
+                {
+                    // The top two pages are opened already: the lines around the words from the full
+                    // stored text, the same as get_snapshot with around= would return.
+                    v["context"] = json!(clip(&ctx, 5000));
                 } else if let Ok(Some(x)) = s.snapshot(h.id)
                     && let Some(p) = lens_core::visits::passage(&clean_text(&s, &mut chrome, &x.app_name, &x.text), &a.query, if rank < 3 { 1200 } else { 450 })
                 {
