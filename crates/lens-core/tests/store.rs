@@ -662,3 +662,31 @@ fn search_shows_the_latest_version_of_a_note_typed_in_several_sessions() {
     let sent = s.search_with("trial call salary", &f, 10).unwrap().into_iter().filter(|h| h.outcome.as_deref() == Some("cleared")).count();
     assert_eq!(sent, 2);
 }
+
+#[test]
+fn a_send_is_checked_against_the_chat_read_afterwards() {
+    let (_d, mut s) = temp_store();
+    let wa = || SurfaceInfo { bundle_id: "net.whatsapp.WhatsApp".into(), app_name: "WhatsApp".into(), window_title: "WhatsApp".into(),
+        url: None, is_browser: false, is_private_window: false };
+    let key = "net.whatsapp.WhatsApp|WhatsApp|AXGroup > AXTextArea|Compose message";
+    let gone = s.record_edit(&session("a", key, "Quick perk for members: DM me for the private registration link!", &[], Outcome::Cleared, 1000.0), &wa(), Some("AXTextArea")).unwrap();
+    let real = s.record_edit(&session("b", key, "Free tickets to the conference in Helsinki, link inside", &[], Outcome::Cleared, 1100.0), &wa(), Some("AXTextArea")).unwrap();
+    let never = s.record_edit(&session("c", key, "a message nobody ever saw on screen afterwards at all", &[], Outcome::Cleared, 9000.0), &wa(), Some("AXTextArea")).unwrap();
+    s.record_snapshot(&input_on("General\nAntoni: house party friday\nYou: Free tickets to the conference in Helsinki, link inside\nSent", wa(), ""), 1200.0).unwrap();
+    assert_eq!(s.seen_after_send(real).unwrap(), Some(true));
+    assert_eq!(s.seen_after_send(gone).unwrap(), Some(false), "chat read again, text not in it");
+    assert_eq!(s.seen_after_send(never).unwrap(), None, "chat never read again: unknown");
+}
+
+#[test]
+fn invisible_direction_marks_in_app_names_do_not_break_the_app_filter() {
+    let (_d, mut s) = temp_store();
+    let wa = SurfaceInfo { bundle_id: "net.whatsapp.WhatsApp".into(), app_name: "\u{200e}WhatsApp".into(),
+        window_title: "\u{200e}WhatsApp".into(), url: None, is_browser: false, is_private_window: false };
+    s.record_snapshot(&input_on("General\nfree tickets to the conference", wa, ""), 10.0).unwrap();
+    let f = lens_core::store::SearchFilter { app: Some("whatsapp".into()), ..Default::default() };
+    let hits = s.search_with("tickets", &f, 5).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].app_name, "WhatsApp");
+    assert_eq!(hits[0].window_title, "WhatsApp");
+}

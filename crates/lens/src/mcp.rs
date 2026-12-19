@@ -206,8 +206,14 @@ pub(crate) fn typing_json(e: &EditRow, max_chars: usize) -> Value {
 /// a later go in the same field carried the text on (an earlier version, not an abandoned draft);
 /// and status "form" for unsent text in a form field (an email, a file name), not a message.
 pub(crate) fn typing_list(edits: &[EditRow], max_chars: usize) -> Vec<Value> {
+    let s = store().ok();
     edits.iter().enumerate().map(|(i, e)| {
         let mut v = typing_json(e, max_chars);
+        if e.outcome == "cleared" && !e.is_search
+            && let Some(Ok(Some(false))) = s.as_ref().map(|s| s.seen_after_send(e.id)) {
+            v["seen_in_chat"] = json!(false);
+            v["note"] = json!("the app was read again within 30 min and this text was not on screen: it may not have gone out (deleted or moved)");
+        }
         if e.outcome != "cleared" && !e.is_search {
             // Newer sessions come first in `edits`.
             if let Some(later) = edits[..i].iter().rev().find(|l| l.field_key == e.field_key && l.started_at > e.started_at
@@ -557,6 +563,10 @@ For a long page or document, open get_snapshot with around= the same words; befo
                     v["edit_id"] = json!(h.id);
                     v["status"] = json!(status(o));
                     v["typed"] = json!(h.text);
+                    if o == "cleared" && let Ok(Some(false)) = s.seen_after_send(h.id) {
+                        v["seen_in_chat"] = json!(false);
+                        v["note"] = json!("the app was read again within 30 min and this text was not on screen: it may not have gone out");
+                    }
                     if let Ok(Some(full)) = s.edit(h.id) && full.after.chars().count() > 600 {
                         v["chars"] = json!(full.after.chars().count());
                         v["clipped"] = json!("open get_snapshot edit_ids for the full text");

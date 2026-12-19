@@ -61,7 +61,13 @@ pub fn is_volatile_line(line: &str) -> bool {
     CLOCK.is_match(&l) || VOLATILE_INLINE.find(&l).is_some_and(|m| m.as_str().len() + 4 >= l.len())
 }
 
+/// Drops invisible direction and zero-width marks some apps put in their names ("\u{200e}WhatsApp").
+pub fn strip_invisible(s: &str) -> String {
+    s.chars().filter(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')).collect()
+}
+
 pub fn normalize_title(title: &str) -> String {
+    let title = strip_invisible(title);
     let t = UNREAD_PREFIX.replace(title.trim(), "");
     UNREAD_INNER.replace_all(&t, "$1").into_owned()
 }

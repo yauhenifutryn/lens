@@ -465,6 +465,7 @@ impl Store {
         self.repair_fill_pasted()?;
         self.repair_moved_drafts()?;
         self.repair_split_sends()?;
+        self.repair_invisible_names()?;
         const KEY: &str = "repair_newline_sends_v1";
         let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
         if done.is_some() {
@@ -737,6 +738,36 @@ impl Store {
         Ok(())
     }
 
+    /// One-time repair (2026-12-19): app names and titles stored with invisible direction marks
+    /// ("\u{200e}WhatsApp") did not match an app filter; field keys get the same cleaning.
+    fn repair_invisible_names(&self) -> Result<()> {
+        const KEY: &str = "repair_invisible_names_v1";
+        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let clean = crate::normalize::strip_invisible;
+        let tx = self.conn.unchecked_transaction()?;
+        let mut n = 0;
+        let surfaces: Vec<(i64, String, String)> = tx.prepare("SELECT id, app_name, window_title FROM surfaces")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_>>()?;
+        for (id, app, title) in surfaces {
+            if clean(&app) != app || clean(&title) != title {
+                n += tx.execute("UPDATE surfaces SET app_name=?1, window_title=?2 WHERE id=?3", params![clean(&app), clean(&title), id])?;
+            }
+        }
+        let keys: Vec<(i64, String)> = tx.prepare("SELECT id, field_key FROM edits")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?;
+        for (id, key) in keys {
+            if clean(&key) != key {
+                n += tx.execute("UPDATE edits SET field_key=?1 WHERE id=?2", params![clean(&key), id])?;
+            }
+        }
+        tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![KEY, n.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// One-time repair (2026-12-19): a half draft emptied right after its full version was sent from
     /// another conversation of the same app (see sent_elsewhere_containing) was stored as a send.
     fn repair_moved_drafts(&self) -> Result<()> {
@@ -791,6 +822,9 @@ impl Store {
 
     fn upsert_surface(tx: &Connection, s: &SurfaceInfo, now: f64, last: &mut Option<(i64, String, String, f64)>,
                       gap: f64) -> Result<i64> {
+        let clean = SurfaceInfo { app_name: crate::normalize::strip_invisible(&s.app_name),
+            window_title: crate::normalize::strip_invisible(&s.window_title), ..s.clone() };
+        let s = &clean;
         let key = surface_key(&s.bundle_id, &s.window_title, s.url.as_deref());
         let known: Option<i64> = tx.query_row("SELECT id FROM surfaces WHERE surface_key=?1", [&key], |r| r.get(0)).optional()?;
         // A search box that mirrors into the URL rewrites it on every keystroke: keep one surface.
@@ -1131,6 +1165,30 @@ impl Store {
     }
 
     /// One typing session by id.
+    /// For a send (the box emptied): whether its text was on screen in that app within 30 minutes
+    /// after. None when the app was not read again (or the text is too short to tell). Some(false)
+    /// does not prove the message stayed unsent, but a real send usually shows up in the chat.
+    pub fn seen_after_send(&self, id: i64) -> Result<Option<bool>> {
+        let row: Option<(String, f64, String)> = self.conn.query_row(
+            "SELECT e.after_text, e.updated_at, s.bundle_id FROM edits e JOIN surfaces s ON s.id=e.surface_id
+             WHERE e.id=?1 AND e.outcome='cleared'", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        let Some((text, at, bundle)) = row else { return Ok(None) };
+        let words = crate::edits::words(&text);
+        let key: Vec<&str> = words.split(' ').take(8).collect();
+        if key.len() < 4 {
+            return Ok(None);
+        }
+        let key = key.join(" ");
+        let mut st = self.conn.prepare(
+            "SELECT n.text FROM snapshots n JOIN surfaces s ON s.id=n.surface_id
+             WHERE s.bundle_id=?1 AND n.last_seen_at > ?2 AND n.last_seen_at <= ?2 + 1800")?;
+        let texts: Vec<String> = st.query_map(params![bundle, at], |r| r.get(0))?.collect::<Result<_>>()?;
+        if texts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(texts.iter().any(|t| crate::edits::words(t).contains(&key))))
+    }
+
     pub fn edit(&self, id: i64) -> Result<Option<EditRow>> {
         Ok(self.edits_where("e.id = ?1", params![id], 1)?.pop())
     }
