@@ -835,16 +835,17 @@ impl Store {
         let result = if let Some((id, first, last, dur, n, text)) = existing {
             let prior = SightingStats { first_seen: first, last_seen: last, duration: dur, sightings: n };
             let stats = self.tracker.observe(&key, Some(prior), now);
-            let text_changed = text != c.text;
+            let merged = Self::merged_text(&text, &c.text).unwrap_or_else(|| c.text.clone());
+            let text_changed = text != merged;
             if text_changed {
                 tx.execute(
                     "UPDATE snapshots SET last_seen_at=?1, duration_s=?2, sighting_count=?3, text=?4, char_count=?5,
                        focused_role=?6, focused_name=?7, focused_path=?8 WHERE id=?9",
-                    params![stats.last_seen, stats.duration, stats.sightings, c.text, c.text.chars().count() as i64,
+                    params![stats.last_seen, stats.duration, stats.sightings, merged, merged.chars().count() as i64,
                             c.focused_role, c.focused_name, c.focused_path, id],
                 )?;
                 tx.execute("DELETE FROM snapshots_fts WHERE rowid=?1", [id])?;
-                Self::insert_snapshot_fts(&tx, id, c)?;
+                Self::insert_snapshot_fts(&tx, id, c, &merged)?;
             } else {
                 tx.execute(
                     "UPDATE snapshots SET last_seen_at=?1, duration_s=?2, sighting_count=?3 WHERE id=?4",
@@ -852,7 +853,11 @@ impl Store {
                 )?;
             }
             RecordResult { snapshot_id: id, surface_id, is_new: false, text_changed, stats }
-        } else if let Some((id, first, last, dur, n, old_hash)) = Self::evolving(&tx, surface_id, &c.text, now, self.tracker.max_gap)? {
+        } else if let Some((id, first, last, dur, n, old_hash, merged)) = Self::evolving(&tx, surface_id, &c.text, now, self.tracker.max_gap)?
+            .and_then(|(id, f, l, d, n, h)| {
+                let old: String = tx.query_row("SELECT text FROM snapshots WHERE id=?1", [id], |r| r.get(0)).ok()?;
+                Self::merged_text(&old, &c.text).map(|m| (id, f, l, d, n, h, m))
+            }) {
             // The page on screen kept changing (live transcript, chat, captions): update that row
             // instead of storing a near-copy every poll. Viewing time continues across the change.
             let prior = SightingStats { first_seen: first, last_seen: last, duration: dur, sightings: n };
@@ -861,11 +866,11 @@ impl Store {
             tx.execute(
                 "UPDATE snapshots SET stable_hash=?1, text=?2, char_count=?3, focused_role=?4, focused_name=?5,
                    focused_path=?6, last_seen_at=?7, duration_s=?8, sighting_count=?9 WHERE id=?10",
-                params![c.stable_hash, c.text, c.text.chars().count() as i64, c.focused_role, c.focused_name,
+                params![c.stable_hash, merged, merged.chars().count() as i64, c.focused_role, c.focused_name,
                         c.focused_path, stats.last_seen, stats.duration, stats.sightings, id],
             )?;
             tx.execute("DELETE FROM snapshots_fts WHERE rowid=?1", [id])?;
-            Self::insert_snapshot_fts(&tx, id, c)?;
+            Self::insert_snapshot_fts(&tx, id, c, &merged)?;
             RecordResult { snapshot_id: id, surface_id, is_new: false, text_changed: true, stats }
         } else {
             let stats = self.tracker.observe(&key, None, now);
@@ -878,11 +883,32 @@ impl Store {
                         c.trigger_at, crate::now(), c.capture_ms, c.redactions],
             )?;
             let id = tx.last_insert_rowid();
-            Self::insert_snapshot_fts(&tx, id, c)?;
+            Self::insert_snapshot_fts(&tx, id, c, &c.text)?;
             RecordResult { snapshot_id: id, surface_id, is_new: true, text_changed: true, stats }
         };
         tx.commit()?;
         Ok(result)
+    }
+
+    /// The text to keep when a page is updated in place: the new text, with the meaningful lines
+    /// that dropped out of the old one kept on top in their order (people who left a call, chat
+    /// messages scrolled off the top). Bare numbers, clock times and "N minutes ago" are not kept.
+    /// None when the result would grow past MERGED_MAX: then the old version stays its own row.
+    fn merged_text(old: &str, new: &str) -> Option<String> {
+        const MERGED_MAX: usize = 60_000;
+        let now: std::collections::HashSet<&str> = new.lines().map(str::trim).collect();
+        let mut seen = std::collections::HashSet::new();
+        // A line that is the start of a current one, or the reverse, was being typed or edited.
+        let edited = |l: &str| now.iter().any(|n| n.len() >= 3 && (n.starts_with(l) || l.starts_with(n)));
+        let kept: Vec<&str> = old.lines().map(str::trim).filter(|l| {
+            !now.contains(l) && l.split_whitespace().count() >= 2 && !crate::normalize::is_volatile_line(l)
+                && !edited(l) && seen.insert(*l)
+        }).collect();
+        if kept.is_empty() {
+            return Some(new.to_string());
+        }
+        let merged = format!("{}\n{new}", kept.join("\n"));
+        (merged.chars().count() <= MERGED_MAX).then_some(merged)
     }
 
     /// The surface's latest snapshot if it was on screen within `max_gap` seconds and the new text
@@ -909,10 +935,10 @@ impl Store {
         Ok(same_page.then_some((id, first, last, dur, n, old_hash)))
     }
 
-    fn insert_snapshot_fts(tx: &Connection, id: i64, c: &SnapshotInput) -> Result<()> {
+    fn insert_snapshot_fts(tx: &Connection, id: i64, c: &SnapshotInput, text: &str) -> Result<()> {
         tx.execute(
             "INSERT INTO snapshots_fts(rowid, text, window_title, app_name, url) VALUES(?1,?2,?3,?4,?5)",
-            params![id, c.text, c.surface.window_title, c.surface.app_name, c.surface.url.clone().unwrap_or_default()],
+            params![id, text, c.surface.window_title, c.surface.app_name, c.surface.url.clone().unwrap_or_default()],
         )?;
         Ok(())
     }

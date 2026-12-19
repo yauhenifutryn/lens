@@ -594,3 +594,40 @@ fn session_for_a_web_app_finds_its_browser_windows_by_title_or_address() {
     assert_eq!(texts("Safari").len(), 3, "a real app name still wins");
     assert_eq!(s.apps_between(50.0, 400.0).unwrap(), vec![("Safari".to_string(), 3)]);
 }
+
+#[test]
+fn people_who_leave_a_call_stay_in_its_record() {
+    let (_d, mut s) = temp_store();
+    let meet = || surface("Meet - Partnerships Kickoff", Some("https://meet.google.com/abc-defg-hij"), "com.apple.Safari");
+    let call = |names: &[&str]| {
+        let mut l = vec!["Partnerships Kickoff", "Turn off microphone", "Leave call", "Send a message", "Karol Wozniak 15:01 Hi guys"];
+        l.extend_from_slice(names);
+        l.join("\n")
+    };
+    let all = call(&["Stanislaw Tomaszewski", "Karol Wozniak", "Konrad Brzoskowski", "Antoni Malocha", "Yauheni Futryn"]);
+    let r1 = s.record_snapshot(&input_on(&all, meet(), ""), 100.0).unwrap();
+    // Three people leave: the grid now shows two tiles, and the count line changes.
+    let later = call(&["Karol Wozniak", "Yauheni Futryn"]) + "\n4";
+    let r2 = s.record_snapshot(&input_on(&later, meet(), ""), 110.0).unwrap();
+    assert_eq!(r1.snapshot_id, r2.snapshot_id, "still one record for the call");
+    let text = s.snapshot(r2.snapshot_id).unwrap().unwrap().text;
+    for name in ["Stanislaw Tomaszewski", "Konrad Brzoskowski", "Antoni Malocha", "Karol Wozniak"] {
+        assert!(text.contains(name), "{name} kept: {text}");
+    }
+    assert_eq!(s.search("Brzoskowski", 5).unwrap().len(), 1, "a name that left is still searchable");
+    // The same content seen again (hash match) keeps the merged lines too.
+    let r3 = s.record_snapshot(&input_on(&later, meet(), ""), 120.0).unwrap();
+    assert!(s.snapshot(r3.snapshot_id).unwrap().unwrap().text.contains("Antoni Malocha"));
+}
+
+#[test]
+fn counters_and_clock_lines_that_change_do_not_pile_up() {
+    let (_d, mut s) = temp_store();
+    let page = |t: &str| format!("Dashboard\nOrders today\nRevenue by region\nTop products this week\n{t}\n3 minutes ago");
+    let mut id = 0;
+    for (i, t) in ["12", "13", "14", "15:01", "15:02"].iter().enumerate() {
+        id = s.record_snapshot(&input_on(&page(t), surface("Dash", None, "com.example"), ""), 100.0 + i as f64).unwrap().snapshot_id;
+    }
+    let text = s.snapshot(id).unwrap().unwrap().text;
+    assert_eq!(text, page("15:02"), "single-token and clock lines are not kept");
+}

@@ -54,6 +54,13 @@ pub fn sha(s: &str) -> String {
 /// An unread count inside a title: " - 1 new item -" (Slack in a browser).
 static UNREAD_INNER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+-\s+\d+\+?\s+new\s+items?(\s+-\s+)").unwrap());
 
+/// A line that only says when or how many: "3 minutes ago", "15:01", "12", "(4)".
+pub fn is_volatile_line(line: &str) -> bool {
+    static CLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\(\[]?\d{1,2}([:.]\d{2}){1,2}\s*(am|pm)?[\)\]]?$|^[\(\[]?\d+[\)\]]?$").unwrap());
+    let l = line.trim().to_lowercase();
+    CLOCK.is_match(&l) || VOLATILE_INLINE.find(&l).is_some_and(|m| m.as_str().len() + 4 >= l.len())
+}
+
 pub fn normalize_title(title: &str) -> String {
     let t = UNREAD_PREFIX.replace(title.trim(), "");
     UNREAD_INNER.replace_all(&t, "$1").into_owned()
