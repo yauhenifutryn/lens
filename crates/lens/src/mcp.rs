@@ -40,7 +40,8 @@ about a document: search_memory, then get_snapshot on the best hit with around= 
 carries a status: 'sent' means the message left the box (the field emptied, or the text then appeared in the \
 conversation); 'not sent' means it was left in the field or abandoned. Call something sent only when its status is \
 sent.\n\nRules: times are local. A search passage is the page's own text, word for word (… marks a cut): \
-quote it and cite its id; open get_snapshot only when the answer is not inside the passage. Snippets and \
+quote it and cite its id when it holds the whole answer; when the question wants several facts (who all, \
+every item, what exactly was sent) or the passage is cut (…) near the answer, open get_snapshot. Snippets and \
 summaries are partial: check them with get_snapshot before quoting exact wording or numbers. If Lens has nothing, say so instead of guessing. If the user asks whether Lens \
 works, call current_context and attention and report exactly what came back, including empty results and errors.";
 
@@ -601,16 +602,17 @@ this morning'. Open get_snapshot edit_ids for a long text in full.")]
                 })
                 .collect();
             let total = kept.len();
-            // A day of typing can run to 150K characters: keep each text short (the full one is a
+            // A day of typing can run to 150K characters: keep each text within 600 characters (the full one is a
             // get_snapshot edit_ids call away) and the whole result within a budget, newest first.
             let mut used = 0;
             let shown: Vec<Value> = kept.into_iter().take(limit).map(|mut v| {
                 if let Some(o) = v.as_object_mut() {
                     o.remove("outcome");
                     o.remove("started");
-                    if let Some(t) = o.get("text").and_then(|t| t.as_str()).map(str::to_string) && t.chars().count() > 280 {
+                    if let Some(t) = o.get("text").and_then(|t| t.as_str()).map(str::to_string) && t.chars().count() > 600 {
                         o.insert("chars".into(), json!(t.chars().count()));
-                        o.insert("text".into(), json!(clip(&t, 280)));
+                        o.insert("clipped".into(), json!("open get_snapshot edit_ids for the full text"));
+                        o.insert("text".into(), json!(clip(&t, 600)));
                     }
                 }
                 v
