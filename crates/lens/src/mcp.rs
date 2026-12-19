@@ -39,10 +39,8 @@ snapshots (what it said before, what changed), and edit_ids for the full text of
 about a document: search_memory, then get_snapshot on the best hit with around= or all_versions=true.\n\nTyping \
 carries a status: 'sent' means the message left the box (the field emptied, or the text then appeared in the \
 conversation); 'not sent' means it was left in the field or abandoned. Call something sent only when its status is \
-sent.\n\nRules: times are local. Passages, snippets and summaries are partial: they show where the answer is. \
-Before answering with exact wording, numbers, names or what was sent, read the full text: the top two search hits \
-already carry it (`context`: the page's lines around your words, as get_snapshot around= gives them; or the whole \
-typed text); for any other hit open get_snapshot. Cite snapshot ids. If Lens has nothing, say so instead of guessing. If the user asks whether Lens \
+sent.\n\nRules: times are local. Excerpts are partial: open get_snapshot before quoting exact wording or \
+numbers, and cite snapshot ids. If Lens has nothing, say so instead of guessing. If the user asks whether Lens \
 works, call current_context and attention and report exactly what came back, including empty results and errors.";
 
 pub(crate) fn when(t: f64) -> String {
@@ -519,24 +517,16 @@ actually on screen; reading the session beats searching when you know the time a
                 v["only_new_lines"] = json!(only_new);
                 v
             }).filter(|v| !(a.around.is_some() && v["text"] == "")).collect();
-            let mut v = json!({ "app": a.app, "from": when(from), "to": when(to), "snapshots": snaps });
-            if rows.is_empty() {
-                let apps: Vec<String> = s.apps_between(from, to).unwrap_or_default().into_iter().map(|(n, c)| format!("{n} ({c})")).collect();
-                v["hint"] = json!(if apps.is_empty() { "nothing was captured in this time window: widen it, or check the time with timeline".to_string() }
-                    else { format!("no window of '{}' in this time; apps with records then: {}", a.app, apps.join(", ")) });
-            }
-            Ok(v)
+            Ok(json!({ "app": a.app, "from": when(from), "to": when(to), "snapshots": snaps }))
         })())
     }
 
     #[tool(description = "Search the user's own screen history in Lens (everything they saw or typed on their Mac, all history) for a topic, person, phrase, page or message. \
 Matching is forgiving: every word first, then other forms of the words, then most of the words (each hit's `matched` says which). \
 One hit per page or window: `versions` is how many snapshots of it matched, and first_seen/last_seen span them. \
-The top two hits come opened: `context` holds the lines around the query words from the page's full stored text \
-(what get_snapshot with around= returns), and typed hits their whole text; answer from those without another call. \
-Other hits have a `passage` (where the query words are densest) to pick from; open get_snapshot on one before quoting \
-it. Narrow with app, domain, since, until; sort='newest' for the latest mention. Typing hits (kind edit) give the typed \
-text and status (sent or not sent).")]
+Every hit has a `passage` (the part of the text with the most query words). Narrow with app, domain, since, until; \
+sort='newest' for the latest mention. Typing hits (kind edit) give the typed text and status (sent or not sent). \
+For a long page or document, open get_snapshot with around= the same words; before quoting, open get_snapshot.")]
     fn search_memory(&self, Parameters(a): Parameters<SearchArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("search_memory", t0, (|| {
@@ -554,7 +544,7 @@ text and status (sent or not sent).")]
                 return Ok(json!({ "hits": [], "summaries": summaries, "hint": search_hint(&s, &a.query, &f) }));
             }
             let mut chrome = std::collections::HashMap::new();
-            Ok(json!({ "hits": hits.iter().enumerate().map(|(rank, h)| {
+            Ok(json!({ "hits": hits.iter().map(|h| {
                 let mut v = json!({ "kind": h.kind, "id": h.id, "app": h.app_name, "title": h.window_title,
                     "url": h.url, "first_seen": when(h.first_seen), "last_seen": when(h.last_seen) });
                 if h.matched != "exact" {
@@ -567,24 +557,8 @@ text and status (sent or not sent).")]
                     v["edit_id"] = json!(h.id);
                     v["status"] = json!(status(o));
                     v["typed"] = json!(h.text);
-                    if let Ok(Some(full)) = s.edit(h.id) && full.after.chars().count() > 600 {
-                        if rank < 2 {
-                            // The top typed hits whole (up to 3000), as get_snapshot edit_ids would give them.
-                            v["typed"] = json!(clip(&full.after, 3000));
-                        }
-                        if full.after.chars().count() > 3000 || rank >= 2 {
-                            v["chars"] = json!(full.after.chars().count());
-                            v["clipped"] = json!("open get_snapshot edit_ids for the full text");
-                        }
-                    }
-                } else if rank < 2 && let Ok(Some(x)) = s.snapshot(h.id)
-                    && let Some(ctx) = lens_core::visits::around(&x.text, &a.query, 8)
-                {
-                    // The top two pages are opened already: the lines around the words from the full
-                    // stored text, the same as get_snapshot with around= would return.
-                    v["context"] = json!(clip(&ctx, 5000));
                 } else if let Ok(Some(x)) = s.snapshot(h.id)
-                    && let Some(p) = lens_core::visits::passage(&clean_text(&s, &mut chrome, &x.app_name, &x.text), &a.query, if rank < 3 { 1200 } else { 450 })
+                    && let Some(p) = lens_core::visits::passage(&clean_text(&s, &mut chrome, &x.app_name, &x.text), &a.query, 450)
                 {
                     v["passage"] = json!(p);
                 } else {
@@ -619,26 +593,8 @@ this morning'. Open get_snapshot edit_ids for a long text in full.")]
                 })
                 .collect();
             let total = kept.len();
-            // A day of typing can run to 150K characters: keep each text within 600 characters (the full one is a
-            // get_snapshot edit_ids call away) and the whole result within a budget, newest first.
-            let mut used = 0;
-            let shown: Vec<Value> = kept.into_iter().take(limit).map(|mut v| {
-                if let Some(o) = v.as_object_mut() {
-                    o.remove("outcome");
-                    o.remove("started");
-                    if let Some(t) = o.get("text").and_then(|t| t.as_str()).map(str::to_string) && t.chars().count() > 600 {
-                        o.insert("chars".into(), json!(t.chars().count()));
-                        o.insert("clipped".into(), json!("open get_snapshot edit_ids for the full text"));
-                        o.insert("text".into(), json!(clip(&t, 600)));
-                    }
-                }
-                v
-            }).take_while(|v| { used += v.to_string().len(); used <= 16000 }).collect();
-            let mut out = json!({ "from": when(from), "to": when(to), "total": total, "shown": shown.len(), "typing": shown });
-            if out["shown"].as_u64().unwrap_or(0) < total as u64 {
-                out["more"] = json!("narrow with app, status or a shorter window to see the rest");
-            }
-            Ok(out)
+            Ok(json!({ "from": when(from), "to": when(to), "total": total, "shown": total.min(limit),
+                "typing": kept.into_iter().take(limit).collect::<Vec<_>>() }))
         })())
     }
 
@@ -661,30 +617,7 @@ this morning'. Open get_snapshot edit_ids for a long text in full.")]
                 (None, Some(t)) => s.events(t - minutes * 60.0, t, 2000),
                 (None, None) => s.events(lens_core::now() - minutes * 60.0, f64::MAX, 2000),
             }.map_err(|e| e.to_string())?;
-            // Four hours of events run to 170K characters. Leave out what repeats (typing_start, which
-            // typing_end follows; a detail that only restates title and url) and keep the newest events,
-            // the ones nearest the moment asked about, within a budget.
-            let mut evs: Vec<Value> = compact_events(&events).into_iter().filter(|v| v["kind"] != "typing_start").map(|mut v| {
-                if let Some(d) = v.get_mut("detail").and_then(|d| d.as_object_mut()) {
-                    d.remove("title");
-                    d.remove("url");
-                    d.remove("role");
-                }
-                if v["detail"].as_object().is_some_and(|d| d.is_empty()) && let Some(o) = v.as_object_mut() {
-                    o.remove("detail");
-                }
-                v
-            }).collect();
-            let mut used = 0;
-            let keep = evs.iter().rev().take_while(|v| { used += v.to_string().len(); used <= 16000 }).count();
-            let omitted = evs.len() - keep;
-            evs.drain(..omitted);
-            let mut v = json!({ "anchor_event_id": anchor, "until": at.map(when), "events": evs });
-            if omitted > 0 {
-                v["earlier_omitted"] = json!(omitted);
-                v["more"] = json!("earlier events left out: ask again with a smaller minutes, or at= an earlier time");
-            }
-            Ok(v)
+            Ok(json!({ "anchor_event_id": anchor, "until": at.map(when), "events": compact_events(&events) }))
         })())
     }
 
