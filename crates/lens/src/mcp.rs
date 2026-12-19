@@ -58,6 +58,32 @@ pub fn clean_text(s: &Store, cache: &mut std::collections::HashMap<String, lens_
     bp.strip(text)
 }
 
+/// Hour, day and week summaries that mention the query (newest first, at most 4), so "when was I
+/// doing X" lands on the period at once. None when an app or site narrows the search.
+fn matching_summaries(s: &Store, query: &str, f: &SearchFilter) -> Vec<Value> {
+    if f.app.is_some() || f.domain.is_some() {
+        return vec![];
+    }
+    let mut all: Vec<(String, lens_core::store::Digest)> = s.digests("").unwrap_or_default().into_iter().collect();
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    let day = |p: &str| chrono::NaiveDate::parse_from_str(p.get(..10).unwrap_or(""), "%Y-%m-%d").ok().map(crate::summaries::local_midnight);
+    all.into_iter()
+        .filter(|(p, d)| {
+            let t = day(p);
+            t.is_none_or(|t| f.since.is_none_or(|x| t + 86400.0 > x) && f.until.is_none_or(|x| t <= x))
+                && lens_core::digest::summary_matches(&d.bullets, query)
+        })
+        .take(4)
+        .map(|(p, d)| {
+            let mut bullets: Vec<String> = d.bullets.iter().filter(|b| lens_core::digest::summary_matches(std::slice::from_ref(*b), query)).take(3).cloned().collect();
+            if bullets.is_empty() {
+                bullets = d.bullets.into_iter().take(2).collect();
+            }
+            json!({ "kind": "summary", "period": p, "bullets": bullets })
+        })
+        .collect()
+}
+
 /// Why a search found nothing: the filters (no records for that app, site or time at all) or the words.
 fn search_hint(s: &Store, query: &str, f: &SearchFilter) -> String {
     let unfiltered = SearchFilter::default();
@@ -285,6 +311,10 @@ pub struct TypingArgs {
 pub struct DayArgs {
     #[schemars(description = "Local date as YYYY-MM-DD, or 'today' / 'yesterday'; default today")]
     pub date: Option<String>,
+    #[schemars(description = "One hour of that day in detail (0-23): its summary, every window with minutes and snapshot_id, and what was typed or sent, each send with the page read just before it")]
+    pub hour: Option<u32>,
+    #[schemars(description = "A whole week instead of a day: 'this', 'last', 'YYYY-Www' or any date in it; returns each day's summary and a week summary")]
+    pub week: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -430,18 +460,27 @@ search_memory or read_session.")]
     #[tool(description = "A whole day in a few lines: a written summary of the day's main threads of work, then each \
 hour with its summary bullets and top windows (app, title, site, minutes, snapshot_id). Use for 'what did I do \
 yesterday', 'summarize my Tuesday', 'how did today go', or to find WHEN something happened before drilling in. \
-Summaries are model-written overviews: before quoting wording, numbers or names, open the snapshot_id with \
-get_snapshot. Hours not summarized yet show only their top windows.")]
+hour=15 gives that hour in detail (every window with minutes and snapshot_id, what was typed and sent, each send with \
+the page read just before it): use it instead of several read_session calls for 'what was I doing at 3pm'. \
+week='last' (or 'this', 'YYYY-Www') gives each day's summary and a week summary. Summaries are model-written \
+overviews: before quoting wording, numbers or names, open the snapshot_id with get_snapshot.")]
     fn day_summary(&self, Parameters(a): Parameters<DayArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("day_summary", t0, (|| {
+            if let Some(w) = a.week.as_deref() {
+                return crate::summaries::week_view(w);
+            }
             let today = Local::now().date_naive();
             let d = match a.date.as_deref().map(str::trim) {
                 None | Some("") | Some("today") => today,
                 Some("yesterday") => today - chrono::Duration::days(1),
                 Some(x) => chrono::NaiveDate::parse_from_str(x, "%Y-%m-%d").map_err(|_| format!("date '{x}' is not YYYY-MM-DD"))?,
             };
-            crate::summaries::day_view(d)
+            match a.hour {
+                Some(h) if h < 24 => crate::summaries::hour_view(d, h),
+                Some(h) => Err(format!("hour {h} is not 0-23")),
+                None => crate::summaries::day_view(d),
+            }
         })())
     }
 
@@ -496,8 +535,9 @@ For a long page or document, open get_snapshot with around= the same words; befo
             };
             let s = store()?;
             let hits = s.search_with(&a.query, &f, a.limit.unwrap_or(20).clamp(1, 30)).map_err(|e| e.to_string())?;
+            let summaries = matching_summaries(&s, &a.query, &f);
             if hits.is_empty() {
-                return Ok(json!({ "hits": [], "hint": search_hint(&s, &a.query, &f) }));
+                return Ok(json!({ "hits": [], "summaries": summaries, "hint": search_hint(&s, &a.query, &f) }));
             }
             let mut chrome = std::collections::HashMap::new();
             Ok(json!({ "hits": hits.iter().map(|h| {
@@ -521,7 +561,7 @@ For a long page or document, open get_snapshot with around= the same words; befo
                     v["snippet"] = json!(h.snippet);
                 }
                 v
-            }).collect::<Vec<_>>() }))
+            }).collect::<Vec<_>>(), "summaries": summaries }))
         })())
     }
 

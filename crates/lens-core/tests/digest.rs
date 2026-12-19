@@ -135,3 +135,37 @@ fn background_waits_for_the_hour_to_end_and_settle() {
     assert!(!background_due(Some(&Cached { created_at: 3700.0, size: 5 }), 9, hour_end, 9000.0), "final already");
     assert!(!background_due(None, 0, hour_end, 9000.0), "nothing captured");
 }
+
+#[test]
+fn each_send_names_the_page_read_just_before_it_in_another_app() {
+    use lens_core::digest::{sends_with_context, Seen};
+    let seen = vec![
+        Seen { app: "Safari".into(), title: "Invoice 12 - Gmail".into(), start: 100.0, end: 160.0 },
+        Seen { app: "Slack".into(), title: "Anna Nowak (DM)".into(), start: 160.0, end: 400.0 },
+        Seen { app: "Notes".into(), title: "Old note".into(), start: 0.0, end: 10.0 },
+    ];
+    let sends = vec![(200.0, "Slack".to_string(), "Anna Nowak (DM)".to_string(), "paid the invoice".to_string()),
+                     (5.0, "Notes".to_string(), "Old note".to_string(), "hello".to_string())];
+    let lines = sends_with_context(&sends, &seen);
+    assert_eq!(lines[0], "Slack · Anna Nowak (DM): \"paid the invoice\" (after Safari · Invoice 12 - Gmail)");
+    assert_eq!(lines[1], "Notes · Old note: \"hello\"");
+}
+
+#[test]
+fn a_week_is_summarized_from_its_days() {
+    use lens_core::digest::{week_input, week_messages};
+    let input = week_input("Week 51, 14 to 20 December 2026", &[("Monday 14".into(), vec!["**Lens:** Fixed sends.".into()])]);
+    assert!(input.contains("Monday 14") && input.contains("Fixed sends"));
+    let m = week_messages(&input);
+    assert!(m[0]["content"].as_str().unwrap().contains("week"));
+}
+
+#[test]
+fn summaries_match_any_form_of_the_words() {
+    use lens_core::digest::summary_matches;
+    let b = vec!["**Faktury:** Sent the November invoices to the accountant.".to_string()];
+    assert!(summary_matches(&b, "invoice november"));
+    assert!(summary_matches(&b, "faktura"));
+    assert!(!summary_matches(&b, "budget"));
+    assert!(summary_matches(&b, "invoice accountant budget"), "most of 3+ words is enough");
+}

@@ -117,14 +117,7 @@ pub fn hour(d: NaiveDate, h: u32) -> Result<Value, String> {
     let top = &acts[..acts.len().min(14)];
     let mut chrome = HashMap::new();
     let texts: Vec<String> = top.iter().map(|a| clean_text(&s, &mut chrome, &a.app, &a.text)).collect();
-    let typed: Vec<String> = s
-        .recent_edits(hs, 500)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .filter(|e| e.updated_at < he && !e.after.trim().is_empty())
-        .rev()
-        .map(|e| format!("{} ({}): {}", e.app_name, e.outcome, e.after.trim()))
-        .collect();
+    let typed = typed_lines(&s, hs, he)?;
     let label = format!("{:02}:00 to {:02}:00 on {}", h, (h + 1) % 24, d.format("%A %-d %B"));
     let input = digest::input(&label, top, &texts, &typed, 12_000);
     let (bullets, model, usage) = call(&digest::messages(&input), &fill)?;
@@ -133,6 +126,132 @@ pub fn hour(d: NaiveDate, h: u32) -> Result<Value, String> {
         .map_err(|e| e.to_string())?;
     log_line(&format!("digest {key} ok {usage}, {} chars", input.chars().count()));
     Ok(digest_json(&key, &bullets, &model, now, false))
+}
+
+/// What was typed in `[from, to)`, oldest first: each send with where it went and the page of
+/// another app read just before it; text left unsent marked so.
+fn typed_lines(s: &lens_core::store::Store, from: f64, to: f64) -> Result<Vec<String>, String> {
+    let edits: Vec<_> = s.recent_edits(from, 500).map_err(|e| e.to_string())?.into_iter()
+        .filter(|e| e.updated_at < to && !e.after.trim().is_empty() && !e.is_search).rev().collect();
+    // Single sightings, not visits: a visit spans every stay on a page, so it would claim to be in
+    // front between stays.
+    let seen: Vec<digest::Seen> = s.between(from - 600.0, to, 5000).map_err(|e| e.to_string())?.into_iter()
+        .map(|x| digest::Seen { app: x.app_name, title: x.window_title, start: x.first_seen, end: x.last_seen.max(x.first_seen + x.duration) }).collect();
+    Ok(edits.iter().map(|e| {
+        if e.outcome == "cleared" {
+            let line = digest::sends_with_context(&[(e.updated_at, e.app_name.clone(), e.window_title.clone(), e.after.clone())], &seen).remove(0);
+            format!("sent in {line}")
+        } else {
+            format!("{} (not sent): {}", e.app_name, e.after.trim())
+        }
+    }).collect())
+}
+
+/// One hour in detail for assistants: its summary, every window with minutes and snapshot ids
+/// (up to 10), and what was typed or sent in it.
+pub fn hour_view(d: NaiveDate, h: u32) -> Result<Value, String> {
+    let s = store()?;
+    let (hs, he) = hour_bounds(d, h);
+    let rows = s.between(hs, he, 5000).map_err(|e| e.to_string())?;
+    let summary = if ready().is_ok() && lens_core::now() >= he {
+        hour(d, h).ok().map(|v| v["bullets"].clone())
+    } else {
+        s.digests(&period(d, h)).unwrap_or_default().remove(&period(d, h)).map(|c| json!(c.bullets))
+    };
+    let acts = activities(&rows);
+    let edits: Vec<Value> = s.recent_edits(hs, 500).map_err(|e| e.to_string())?.into_iter()
+        .filter(|e| e.updated_at < he && !e.after.trim().is_empty() && !e.is_search).rev()
+        .map(|e| json!({ "time": when(e.updated_at), "app": e.app_name, "title": e.window_title, "edit_id": e.id,
+            "status": lens_core::edits::status(&e.outcome), "text": crate::mcp::clip(e.after.trim(), 300) }))
+        .collect();
+    Ok(json!({
+        "date": day_key(d),
+        "hour": format!("{:02}:00-{:02}:00", h, (h + 1) % 24),
+        "summary": summary,
+        "windows": acts.iter().take(10).map(|a| json!({
+            "app": a.app, "title": if a.topic.is_empty() { a.app.clone() } else { a.topic.clone() },
+            "site": a.domain, "minutes": (a.seconds / 60.0 * 10.0).round() / 10.0, "snapshot_id": a.latest_id,
+        })).collect::<Vec<_>>(),
+        "windows_total": acts.len(),
+        "sends_in_context": typed_lines(&s, hs, he)?.into_iter().filter(|l| l.starts_with("sent in ")).collect::<Vec<_>>(),
+        "typed": edits,
+        "note": "Summaries are model-written overviews. Open get_snapshot on a snapshot_id (or edit_ids) before quoting.",
+    }))
+}
+
+/// The Monday of the week `spec` names: "this", "last", "YYYY-Www", or any date in it.
+pub fn week_start(spec: &str) -> Result<NaiveDate, String> {
+    use chrono::Datelike;
+    let today = Local::now().date_naive();
+    let monday = |d: NaiveDate| d - Days::days(i64::from(d.weekday().num_days_from_monday()));
+    match spec.trim().to_lowercase().as_str() {
+        "" | "this" | "this week" => Ok(monday(today)),
+        "last" | "last week" => Ok(monday(today) - Days::days(7)),
+        x if x.contains("-w") => {
+            let (y, w) = x.split_once("-w").ok_or("week as YYYY-Www")?;
+            let (y, w): (i32, u32) = (y.parse().map_err(|_| "week as YYYY-Www")?, w.parse().map_err(|_| "week as YYYY-Www")?);
+            NaiveDate::from_isoywd_opt(y, w, chrono::Weekday::Mon).ok_or_else(|| format!("no week {x}"))
+        }
+        x => NaiveDate::parse_from_str(x, "%Y-%m-%d").map(monday).map_err(|_| format!("week '{x}' is not this, last, YYYY-Www or a date")),
+    }
+}
+
+pub fn week_key(monday: NaiveDate) -> String {
+    use chrono::Datelike;
+    let w = monday.iso_week();
+    format!("{}-W{:02}", w.year(), w.week())
+}
+
+/// A week for assistants: each day's summary (written from its hours when missing) and a week
+/// summary made from them, cached until a day changes.
+pub fn week_view(spec: &str) -> Result<Value, String> {
+    let monday = week_start(spec)?;
+    let today = Local::now().date_naive();
+    let can_write = ready().is_ok();
+    let mut days = Vec::new();
+    for i in 0..7 {
+        let d = monday + Days::days(i);
+        if d > today {
+            break;
+        }
+        let v = if can_write { day(d, true).unwrap_or_else(|_| day(d, false).ok().flatten()) } else { day(d, false)? };
+        if let Some(v) = v {
+            let bullets: Vec<String> = v["bullets"].as_array().map(|b| b.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            days.push((d, bullets));
+        }
+    }
+    let key = week_key(monday);
+    let s = store()?;
+    let size: i64 = days.iter().map(|(d, b)| {
+        s.digests(&day_key(*d)).unwrap_or_default().get(&day_key(*d)).map(|c| c.cached.size).unwrap_or(0) + b.len() as i64
+    }).sum();
+    let cached = s.digests(&key).unwrap_or_default().remove(&key);
+    let week_end = local_midnight(monday + Days::days(7));
+    let now = lens_core::now();
+    let summary = match cached {
+        Some(c) if !can_write || !digest::needs_digest(Some(&c.cached), size, week_end, now) => Some(c.bullets),
+        _ if can_write && !days.is_empty() => {
+            let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let fill = ready()?;
+            let labelled: Vec<(String, Vec<String>)> = days.iter().map(|(d, b)| (d.format("%A %-d %B").to_string(), b.clone())).collect();
+            let label = format!("{key}, {} to {}", monday.format("%-d %B"), (monday + Days::days(6)).format("%-d %B %Y"));
+            let input = digest::week_input(&label, &labelled);
+            let (bullets, model, usage) = call(&digest::week_messages(&input), &fill)?;
+            lens_core::store::Store::open(&Paths::database())
+                .and_then(|w| w.put_digest(&key, &bullets, &model, now, size))
+                .map_err(|e| e.to_string())?;
+            log_line(&format!("digest {key} ok {usage}"));
+            Some(bullets)
+        }
+        _ => None,
+    };
+    Ok(json!({
+        "week": key,
+        "from": day_key(monday),
+        "week_summary": summary,
+        "days": days.iter().map(|(d, b)| json!({ "date": day_key(*d), "summary": b })).collect::<Vec<_>>(),
+        "note": "Model-written overviews. For one day use day_summary with date; for one hour add hour. Open snapshots before quoting.",
+    }))
 }
 
 /// The summary of a whole day, made from its hour summaries. With `write` false it only returns

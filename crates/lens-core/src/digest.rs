@@ -263,3 +263,59 @@ pub fn day_input(label: &str, hours: &[(String, Vec<String>)]) -> String {
 pub fn day_messages(input: &str) -> Vec<Value> {
     vec![json!({ "role": "system", "content": DAY_SYSTEM }), json!({ "role": "user", "content": input })]
 }
+
+/// A stay on a window, for placing sends: what was in front before each.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    pub app: String,
+    pub title: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// One line per send `(at, app, title, text)`: where it went and what it said, plus the window of
+/// another app in front during the 10 minutes before it (the email read before the reply in
+/// Slack), so summaries can link the two.
+pub fn sends_with_context(sends: &[(f64, String, String, String)], seen: &[Seen]) -> Vec<String> {
+    sends.iter().map(|(at, app, title, text)| {
+        let before = seen.iter()
+            .filter(|s| s.app != *app && s.start < *at && s.end >= at - 600.0)
+            .max_by(|a, b| a.end.min(*at).total_cmp(&b.end.min(*at)));
+        let mut line = format!("{app} · {}: \"{}\"", clean_title(app, title), clip(text.trim(), 240));
+        if let Some(b) = before {
+            line.push_str(&format!(" (after {} · {})", b.app, clean_title(&b.app, &b.title)));
+        }
+        line
+    }).collect()
+}
+
+const WEEK_SYSTEM: &str = "You summarize a person's week on their computer from day-by-day summaries of it.\n\
+Write 4 to 7 bullets about the main threads of work across the week, most time first, not day by day. Each bullet: a \
+short bold topic, a colon, then one or two plain sentences on what was done and how it moved during the week, naming the \
+concrete projects, people and documents, and which days when it helps.\n\
+Format exactly: - **Topic:** Sentence.\n\
+Use only what the day summaries say. Past tense without a subject. No em dashes. No preamble. Output only the bullets.";
+
+/// The prompt body for a week: each day's label and bullets, oldest first.
+pub fn week_input(label: &str, days: &[(String, Vec<String>)]) -> String {
+    day_input(label, days).replacen("Day: ", "Week: ", 1)
+}
+
+pub fn week_messages(input: &str) -> Vec<Value> {
+    vec![json!({ "role": "system", "content": WEEK_SYSTEM }), json!({ "role": "user", "content": input })]
+}
+
+/// Whether summary bullets mention the query: every word in any form, or for three or more
+/// content words, most of them (as search does).
+pub fn summary_matches(bullets: &[String], query: &str) -> bool {
+    let stems: Vec<(String, bool)> = crate::visits::query_stems(query).into_iter()
+        .filter(|(w, _)| w.chars().count() >= 3 && !crate::visits::STOPWORDS.contains(&w.as_str())).collect();
+    if stems.is_empty() {
+        return false;
+    }
+    let words: std::collections::HashSet<String> = bullets.iter()
+        .flat_map(|b| crate::visits::fold(b).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>())
+        .collect();
+    let hit = stems.iter().filter(|(s, p)| words.iter().any(|w| if *p { w.starts_with(s.as_str()) } else { w == s })).count();
+    if stems.len() >= 3 { hit * 5 >= stems.len() * 3 } else { hit == stems.len() }
+}
