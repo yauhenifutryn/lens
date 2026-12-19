@@ -3,7 +3,7 @@
 use crate::ax::{self, cfstr};
 use lens_core::platform::{AppInfo, FieldRead, FocusInfo, Limits, Reader, WindowRead};
 use lens_core::privacy::{is_browser, EDITABLE_ROLES};
-use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
 use std::cell::RefCell;
@@ -380,13 +380,10 @@ impl Reader for MacReader {
         let sys = unsafe { AXUIElement::new_system_wide() };
         unsafe { sys.set_messaging_timeout(0.5) };
         let ax_pid = ax::element_attr(&sys, &self.names.focused_application).and_then(|el| ax::pid(&el));
-        // A background-only helper (an updater, a daemon) can hold accessibility focus with no
-        // window while the user works in another app; capture the app macOS has active instead.
-        let background_only = ax_pid
-            .and_then(NSRunningApplication::runningApplicationWithProcessIdentifier)
-            .is_some_and(|a| a.activationPolicy() == NSApplicationActivationPolicy::Prohibited);
         let active = NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| a.processIdentifier());
-        let pid = choose_front(ax_pid, background_only, active)?;
+        // A helper with no window (an updater, the unlock agent that lingers after Touch ID) can hold
+        // accessibility focus while the user works in another app: then capture the app macOS has active.
+        let pid = choose_front(ax_pid, active, |p| self.focused_window(&self.app_element(p)).is_some())?;
         let (bundle_id, name) = self.app_names(pid)?;
         Some(AppInfo { pid, bundle_id, name })
     }
@@ -429,12 +426,13 @@ impl Reader for MacReader {
     }
 }
 
-/// Which app to capture: the one with accessibility focus, unless that is a background-only
-/// process (no windows, never what the user is looking at); then the app macOS has active.
-pub(crate) fn choose_front(ax_pid: Option<i32>, ax_background_only: bool, active_pid: Option<i32>) -> Option<i32> {
-    match ax_pid {
-        Some(p) if !ax_background_only => Some(p),
-        _ => active_pid,
+/// Which app to capture: the one with accessibility focus when it is the app macOS has active or
+/// it shows a window (an overlay panel, the lock screen); otherwise the active app.
+pub(crate) fn choose_front(ax_pid: Option<i32>, active_pid: Option<i32>, has_window: impl FnOnce(i32) -> bool) -> Option<i32> {
+    match (ax_pid, active_pid) {
+        (Some(a), Some(f)) if a != f && !has_window(a) => Some(f),
+        (Some(a), _) => Some(a),
+        (None, f) => f,
     }
 }
 
@@ -443,10 +441,11 @@ mod tests {
     use super::choose_front;
 
     #[test]
-    fn a_background_helper_holding_focus_does_not_hide_the_app_in_front() {
-        assert_eq!(choose_front(Some(63570), true, Some(4242)), Some(4242));
-        assert_eq!(choose_front(Some(100), false, Some(4242)), Some(100), "a normal focused app wins (panels, overlays)");
-        assert_eq!(choose_front(None, false, Some(4242)), Some(4242));
-        assert_eq!(choose_front(Some(63570), true, None), None);
+    fn a_windowless_helper_holding_focus_does_not_hide_the_app_in_front() {
+        assert_eq!(choose_front(Some(63570), Some(4242), |_| false), Some(4242), "updater or unlock agent with no window");
+        assert_eq!(choose_front(Some(100), Some(4242), |_| true), Some(100), "an overlay panel or the lock screen keeps focus");
+        assert_eq!(choose_front(Some(4242), Some(4242), |_| panic!("no window check when they agree")), Some(4242));
+        assert_eq!(choose_front(None, Some(4242), |_| false), Some(4242));
+        assert_eq!(choose_front(Some(63570), None, |_| false), Some(63570));
     }
 }
