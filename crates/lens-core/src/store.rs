@@ -195,6 +195,8 @@ pub struct SearchHit {
     pub versions: i64,
     #[serde(skip)]
     pub surface_id: Option<i64>,
+    /// Pages: the best-matching snapshot when the hit points at a later version of the page.
+    pub earlier_id: Option<i64>,
 }
 
 /// Narrows `Store::search_with`. App names match in any case.
@@ -1352,7 +1354,7 @@ impl Store {
         let q = q.join(" OR ");
         let hit = |kind: HitKind| {
             move |r: &Row| -> rusqlite::Result<SearchHit> {
-                Ok(SearchHit { kind, id: r.get(0)?, app_name: r.get(1)?, window_title: r.get(2)?, url: r.get(3)?, last_seen: r.get(4)?, snippet: r.get(5)?, rank: r.get(6)?, text: None, outcome: None, first_seen: r.get(4)?, matched: "some_words".into(), versions: 1, surface_id: r.get(7)? })
+                Ok(SearchHit { kind, id: r.get(0)?, app_name: r.get(1)?, window_title: r.get(2)?, url: r.get(3)?, last_seen: r.get(4)?, snippet: r.get(5)?, rank: r.get(6)?, text: None, outcome: None, first_seen: r.get(4)?, matched: "some_words".into(), versions: 1, surface_id: r.get(7)?, earlier_id: None })
             }
         };
         let mut st = self.conn.prepare(
@@ -1488,6 +1490,7 @@ impl Store {
                     matched: matched.to_string(),
                     versions: 1,
                     surface_id: r.get(10)?,
+                    earlier_id: None,
                 })
             }
         };
@@ -1574,13 +1577,14 @@ impl Store {
             p.versions = n.max(1);
             p.first_seen = a.unwrap_or(p.first_seen);
             p.last_seen = b.unwrap_or(p.last_seen);
-            // A page seen in several versions (a chat that kept growing) is shown by its latest
-            // version that still matches, not an earlier one that only scored a bit higher: the
-            // earlier reply is usually superseded by what came after it. The page keeps its rank.
+            // A page seen in several versions is shown by its latest version that still matches (a
+            // chat that kept growing), and the best-matching one is kept as earlier_id (a page
+            // revisited for days, whose detail of that day only an earlier version holds).
             if n > 1 {
                 let latest: Option<i64> = latest_match.query_row(
                     params![q, p.surface_id, since, until, p.app_name, p.window_title, p.url], |r| r.get(0)).optional()?;
-                if let Some(id) = latest {
+                if let Some(id) = latest.filter(|id| *id != p.id) {
+                    p.earlier_id = Some(p.id);
                     p.id = id;
                 }
             }

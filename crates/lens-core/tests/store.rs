@@ -705,6 +705,7 @@ fn a_page_hit_shows_its_latest_matching_version_not_an_earlier_denser_one() {
     let hits = s.search_with("cover dinner market capital", &lens_core::store::SearchFilter::default(), 10).unwrap();
     assert_eq!(hits.len(), 1, "one hit per page");
     assert_eq!(hits[0].id, b, "the latest version that matches");
+    assert_eq!(hits[0].earlier_id, Some(a), "and the best-matching earlier one");
     assert_eq!(hits[0].versions, 2);
     // Asked about the time of the early reply: that version.
     let then = lens_core::store::SearchFilter { until: Some(200.0), ..Default::default() };

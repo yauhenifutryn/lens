@@ -529,7 +529,8 @@ actually on screen; reading the session beats searching when you know the time a
 
     #[tool(description = "Search the user's own screen history in Lens (everything they saw or typed on their Mac, all history) for a topic, person, phrase, page or message. \
 Matching is forgiving: every word first, then other forms of the words, then most of the words (each hit's `matched` says which). \
-One hit per page or window: `versions` is how many snapshots of it matched, and first_seen/last_seen span them. \
+One hit per page or window: `versions` is how many snapshots of it matched, and first_seen/last_seen span them; \
+the hit shows its latest matching version, and `earlier` the best match of an earlier version when it differs. \
 Every hit has a `passage` (the part of the text with the most query words). Narrow with app, domain, since, until; \
 sort='newest' for the latest mention. Typing hits (kind edit) give the typed text and status (sent or not sent). \
 For a long page or document, open get_snapshot with around= the same words; before quoting, open get_snapshot.")]
@@ -574,6 +575,13 @@ For a long page or document, open get_snapshot with around= the same words; befo
                 } else if let Ok(Some(x)) = s.snapshot(h.id)
                     && let Some(p) = lens_core::visits::passage(&clean_text(&s, &mut chrome, &x.app_name, &x.text), &a.query, 450)
                 {
+                    // The page changed between versions: the best match of an earlier one too.
+                    if let Some(e) = h.earlier_id.and_then(|e| s.snapshot(e).ok().flatten())
+                        && let Some(ep) = lens_core::visits::passage(&clean_text(&s, &mut chrome, &e.app_name, &e.text), &a.query, 450)
+                        && ep != p
+                    {
+                        v["earlier"] = json!({ "id": e.id, "last_seen": when(e.last_seen), "passage": ep });
+                    }
                     v["passage"] = json!(p);
                 } else {
                     v["snippet"] = json!(h.snippet);
