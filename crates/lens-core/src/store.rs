@@ -1455,6 +1455,35 @@ impl Store {
              ORDER BY {order} LIMIT ?2"))?;
         let mut edits: Vec<SearchHit> = st.query_map(params![q, fetch, f.app, since, until], hit(HitKind::Edit))?.collect::<Result<_>>()?;
         edits.retain(|h| self.edit(h.id).ok().flatten().is_some());
+        // A note or document typed in several sessions: text left in the field is replaced by the
+        // field's later sessions, so a hit shows the latest version within the asked time range.
+        // Sent messages (the box emptied) are each their own message and stay separate.
+        let mut later = self.conn.prepare(
+            "SELECT id, after_text, outcome, updated_at FROM edits
+             WHERE field_key=?1 AND outcome<>'cleared' AND updated_at > ?2 AND started_at <= ?3 AND trim(after_text)<>''
+             ORDER BY updated_at DESC LIMIT 50")?;
+        for h in edits.iter_mut().filter(|h| h.outcome.as_deref() != Some("cleared")) {
+            let Some(row) = self.edit(h.id)? else { continue };
+            let rows: Vec<(i64, String, String, f64)> = later
+                .query_map(params![row.field_key, row.updated_at, until], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<_>>()?;
+            // Only a later version of the same text (most of its words kept), not another draft in that box.
+            let same_text = |t: &str| {
+                let now: std::collections::HashSet<String> = crate::edits::words(t).split(' ').map(String::from).collect();
+                let was: Vec<String> = crate::edits::words(&row.after).split(' ').map(String::from).collect();
+                !was.is_empty() && was.iter().filter(|w| now.contains(*w)).count() * 10 >= was.len() * 6
+            };
+            let versions = 1 + rows.iter().filter(|r| same_text(&r.1)).count() as i64;
+            if let Some((id, text, outcome, at)) = rows.into_iter().find(|r| same_text(&r.1)) {
+                h.id = id;
+                h.text = Some(if text.chars().count() > 600 { format!("{}…", text.chars().take(600).collect::<String>()) } else { text });
+                h.outcome = Some(outcome);
+                h.last_seen = at;
+                h.versions = versions;
+            }
+        }
+        let mut shown = std::collections::HashSet::new();
+        edits.retain(|h| shown.insert(h.id));
         if let Some(d) = &f.domain {
             snaps.retain(|h| on_domain(h.url.as_deref(), d));
             edits.retain(|h| on_domain(h.url.as_deref(), d));

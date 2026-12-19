@@ -631,3 +631,34 @@ fn counters_and_clock_lines_that_change_do_not_pile_up() {
     let text = s.snapshot(id).unwrap().unwrap().text;
     assert_eq!(text, page("15:02"), "single-token and clock lines are not kept");
 }
+
+#[test]
+fn search_shows_the_latest_version_of_a_note_typed_in_several_sessions() {
+    let (_d, mut s) = temp_store();
+    let note = SurfaceInfo { bundle_id: "com.apple.TextEdit".into(), app_name: "TextEdit".into(), window_title: "Trial.txt".into(),
+        url: None, is_browser: false, is_private_window: false };
+    let key = "com.apple.TextEdit|Trial.txt|AXWindow > AXTextArea|";
+    let first = "questions for the trial call\nSalary?\nEnterprise sales?";
+    let last = "questions for the trial call\nSalary?\nEnterprise sales?\nHow long hiring takes?\nHow salary is structured";
+    s.record_edit(&session("a", key, first, &[], Outcome::Idle, 1000.0), &note, Some("AXTextArea")).unwrap();
+    s.record_edit(&session("b", key, last, &[], Outcome::Blurred, 5000.0), &note, Some("AXTextArea")).unwrap();
+    let f = lens_core::store::SearchFilter::default();
+    let edits: Vec<_> = s.search_with("trial call salary", &f, 10).unwrap().into_iter().filter(|h| h.outcome.is_some()).collect();
+    assert_eq!(edits.len(), 1, "one hit for the note: {edits:?}");
+    assert!(edits[0].text.as_deref().unwrap().contains("How long hiring takes"), "latest text: {:?}", edits[0].text);
+    assert_eq!(edits[0].versions, 2);
+    // Asked about a time before the later session: the version as it was then.
+    let early = lens_core::store::SearchFilter { until: Some(2000.0), ..Default::default() };
+    let e: Vec<_> = s.search_with("trial call salary", &early, 10).unwrap().into_iter().filter(|h| h.outcome.is_some()).collect();
+    assert!(!e[0].text.as_deref().unwrap().contains("hiring"));
+    // Another unsent draft later in the same box is not a version of the note.
+    s.record_edit(&session("x", key, "completely different shopping list eggs milk", &[], Outcome::Idle, 5500.0), &note, Some("AXTextArea")).unwrap();
+    let again: Vec<_> = s.search_with("trial call salary", &f, 10).unwrap().into_iter().filter(|h| h.outcome.is_some()).collect();
+    assert!(again[0].text.as_deref().unwrap().contains("How long hiring takes"), "{again:?}");
+    // Sent messages in one box are separate messages, never merged.
+    let chat = "com.tinyspeck|general|AXTextArea|Message";
+    s.record_edit(&session("c", chat, "the trial call salary is fine", &[], Outcome::Cleared, 6000.0), &note, Some("AXTextArea")).unwrap();
+    s.record_edit(&session("d", chat, "trial call salary moved to friday", &[], Outcome::Cleared, 7000.0), &note, Some("AXTextArea")).unwrap();
+    let sent = s.search_with("trial call salary", &f, 10).unwrap().into_iter().filter(|h| h.outcome.as_deref() == Some("cleared")).count();
+    assert_eq!(sent, 2);
+}
