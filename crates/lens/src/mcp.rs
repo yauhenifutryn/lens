@@ -29,10 +29,14 @@ morning', 'summarize my last hour', or when knowing what is on their screen woul
 user names Lens ('my lens', 'use Lens'), use these tools rather than any other memory tool. It is not for general \
 knowledge.\n\nRouting: current_context for right now; recent_activity for the last minutes up to a day, as visits; \
 attention for time and focus over hours; day_summary for a whole day ('what did I do yesterday') as a written \
-overview with each hour; search_memory for a topic, person or phrase across all history; timeline \
+overview with each hour, with hour=N for one hour in detail ('what was I doing at 3pm') and week='last' for a week; \
+search_memory for a topic, person, phrase, page or document across all history (forgiving: other word forms and partial \
+matches count, one hit per page with a passage, plus matching summaries for 'when was I doing X'); \
 typing for everything typed in a window, by status (sent, not sent); timeline for the order of actions (before_last_send for 'before I sent that', at for a clock time); read_session for one \
-app's screen record over a known time window; get_snapshot (one id or several) for the full text behind any visit or \
-hit, with around='words' for just the relevant lines, and edit_ids for the full text of something typed.\n\nTyping \
+app's screen record over a known time window; get_snapshot (up to 20 ids) for the full text behind any visit or \
+hit, with around='words' for just the relevant lines, all_versions=true for a document or chat across all its \
+snapshots (what it said before, what changed), and edit_ids for the full text of something typed. For a question \
+about a document: search_memory, then get_snapshot on the best hit with around= or all_versions=true.\n\nTyping \
 carries a status: 'sent' means the message left the box (the field emptied, or the text then appeared in the \
 conversation); 'not sent' means it was left in the field or abandoned. Call something sent only when its status is \
 sent.\n\nRules: times are local. Excerpts are partial: open get_snapshot before quoting exact wording or \

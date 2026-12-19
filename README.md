@@ -35,13 +35,13 @@ I've been using Goldfish, which does this really well. But I wanted my own: some
 |---|---|
 | `current_context` | What's in front of you now, plus the last few minutes. |
 | `recent_activity` | Every page or window, newest first: how long you looked, how often you came back, which field you were in, the newest text. |
-| `day_summary` | A written summary of a day, with each hour's bullets and top windows. |
+| `day_summary` | A written summary of a day, with each hour's bullets and top windows. One hour in detail (every window, what you typed and sent, and what you read just before each send), or a whole week. |
 | `attention` | Where your time and focus went: per app and site, longest focus, app switches, messages sent. |
 | `typing` | Everything you typed in a time window, marked sent, not sent or search. |
 | `timeline` | Everything you did, in order: before your last sent message, or up to a clock time. |
-| `search_memory` | Full-text search over everything you saw and typed, by app and time, best match or newest first. Typed hits say whether they were sent. |
+| `search_memory` | Search over everything you saw and typed, by app, site and time, best match or newest first. Forgiving: other word forms (plurals, Polish endings) and most-of-the-words matches count, and each hit says how it matched. One hit per page with a passage around the words, plus the hour, day or week summaries that mention them. Typed hits say whether they were sent. |
 | `read_session` | One app's record over a stretch of time, without the app's own labels and showing only what changed. |
-| `get_snapshot` | Captured pages in full, or only the lines around given words; typing sessions in full. |
+| `get_snapshot` | Captured pages (up to 20 at once, sharing about 36k characters): long ones keep their start and newest end; or only the lines around given words; or a document or chat across all its snapshots, with the lines that scrolled past or were edited away. Typing sessions in full. |
 
 The server tells the agent what Lens is for, so it reaches for Lens on questions about your own recent work without being told. Every call is logged as one line without any content, so you can see which agent used it and when.
 
@@ -53,7 +53,9 @@ Cursor in a text field (Gmail, Slack, LinkedIn, Notes, anything), press ⌃⌥K.
 - **A few words typed:** that's your hint. It can be the start of the message, a few keywords, or an instruction like "say yes but ask for Friday" or "longer, mention the budget", in any language. Lens writes the whole message and replaces your hint with it.
 - **A long text:** if you're writing a document, it continues at the cursor and never replaces what you wrote.
 - **Length fits the place.** A chat reply stays a sentence or two. An email, or a prompt to an AI assistant, can be a few paragraphs when the context calls for it.
-- **It doesn't repeat you.** It knows which messages you already sent, and if a draft repeats one, it asks again.
+- **It doesn't repeat you.** It knows which messages you already sent, and if a draft repeats one, it asks again. A draft of its own that you delete, and the hint it replaces, never count as sent.
+- **It knows what you've been working on with them.** Replying to someone, it sees your recent work that shares their name, company or topic (what you wrote first) and any meeting with them on screen, and can mention it briefly. Unrelated work stays out.
+- **It writes like you.** For messages to people it looks at a few of your real messages from similar places, and at a short note on how you write that it learns from the drafts you edit before sending (never from your typos, and never from what you type to AI assistants). The note is in the dashboard under Health, where you can edit it.
 - It never sends anything. Key press to text in the field takes about 2 to 4 seconds.
 
 ## Privacy
