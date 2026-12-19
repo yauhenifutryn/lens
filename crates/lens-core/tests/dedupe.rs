@@ -111,3 +111,12 @@ fn a_query_that_only_grows_or_shrinks_is_the_same_page_evolving() {
     assert!(!query_evolved("https://www.google.com/search?q=cats", "https://www.google.com/search?q=dogs"), "a new search");
     assert!(!query_evolved(&format!("{base}?search=cus"), "https://app.viktor.com/settings?search=cus"), "another page");
 }
+
+#[test]
+fn unread_counts_inside_a_title_do_not_make_it_another_window() {
+    use lens_core::normalize::normalize_title;
+    let base = normalize_title("executive-board (Channel) - START Warsaw - Slack");
+    assert_eq!(normalize_title("executive-board (Channel) - START Warsaw - 1 new item - Slack"), base);
+    assert_eq!(normalize_title("executive-board (Channel) - START Warsaw - 12 new items - Slack"), base);
+    assert_eq!(normalize_title("(3) Inbox - Gmail"), "Inbox - Gmail");
+}

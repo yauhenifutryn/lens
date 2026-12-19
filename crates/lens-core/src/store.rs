@@ -464,6 +464,7 @@ impl Store {
         self.repair_fill_clears()?;
         self.repair_fill_pasted()?;
         self.repair_moved_drafts()?;
+        self.repair_split_sends()?;
         const KEY: &str = "repair_newline_sends_v1";
         let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
         if done.is_some() {
@@ -709,6 +710,29 @@ impl Store {
         }
         tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                    params![KEY, n.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One-time repair (2026-12-19): sends that a later one replaces (see supersede_sends), applied
+    /// to the rows stored before the rule, oldest first.
+    fn repair_split_sends(&self) -> Result<()> {
+        const KEY: &str = "repair_split_sends_v1";
+        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let mut st = self.conn.prepare("SELECT id, field_key, before_text, after_text, updated_at FROM edits WHERE outcome='cleared' ORDER BY updated_at")?;
+        let rows: Vec<(i64, String, String, String, f64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_>>()?;
+        drop(st);
+        let tx = self.conn.unchecked_transaction()?;
+        let mut n = 0;
+        for (id, key, before, after, at) in rows {
+            if !crate::edits::is_search_field(&key) {
+                n += self.supersede_sends(&key, &before, &after, at, id)?;
+            }
+        }
+        tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![KEY, n.to_string()])?;
         tx.commit()?;
         Ok(())
     }
@@ -1245,6 +1269,35 @@ impl Store {
         hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
         hits.truncate(limit.max(0) as usize);
         Ok(hits)
+    }
+
+    /// Sends this one replaces, so that one message counts once. Two cases:
+    /// - the box emptied for a moment while typing (Slack): an earlier send from the same field in
+    ///   the last 15 s whose words this one starts with;
+    /// - an edit of a sent message (a field named like "Edit message"): an earlier send of the same
+    ///   app in the last 10 minutes whose text the edit box started with.
+    ///   They are marked not sent; returns how many.
+    pub fn supersede_sends(&self, field_key: &str, before: &str, after: &str, at: f64, own_id: i64) -> Result<usize> {
+        let (b, a) = (crate::edits::words(before), crate::edits::words(after));
+        let bundle = field_key.split('|').next().unwrap_or("");
+        let is_edit = field_key.rsplit('|').next().unwrap_or("").to_lowercase().contains("edit");
+        let mut st = self.conn.prepare(
+            "SELECT e.id, e.field_key, e.after_text, e.updated_at FROM edits e
+             WHERE e.outcome='cleared' AND e.id<>?1 AND e.field_key LIKE ?2 || '|%' AND e.updated_at BETWEEN ?3 - 600 AND ?3",
+        )?;
+        let rows: Vec<(i64, String, String, f64)> = st.query_map(params![own_id, bundle, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_>>()?;
+        let same_field = |k: &str| crate::edits::same_field(k, field_key);
+        let ids: Vec<i64> = rows.into_iter().filter(|(_, k, t, when)| {
+            let w = crate::edits::words(t);
+            let blip = same_field(k) && at - when <= 15.0 && w.split(' ').count() >= 3 && a.len() > w.len() && a.starts_with(&w);
+            let edited = is_edit && !b.is_empty() && w == b && b != a;
+            blip || edited
+        }).map(|r| r.0).collect();
+        for id in &ids {
+            self.conn.execute("UPDATE edits SET outcome='blurred' WHERE id=?1", [id])?;
+            self.conn.execute("UPDATE events SET detail=json_set(detail, '$.outcome', 'blurred') WHERE edit_id=?1 AND kind='typing_end'", [id])?;
+        }
+        Ok(ids.len())
     }
 
     /// Whether a longer message containing `text` was sent from another field of the same app in

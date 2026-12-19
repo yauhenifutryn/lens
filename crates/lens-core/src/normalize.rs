@@ -51,8 +51,12 @@ pub fn sha(s: &str) -> String {
     d[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// An unread count inside a title: " - 1 new item -" (Slack in a browser).
+static UNREAD_INNER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+-\s+\d+\+?\s+new\s+items?(\s+-\s+)").unwrap());
+
 pub fn normalize_title(title: &str) -> String {
-    UNREAD_PREFIX.replace(title.trim(), "").into_owned()
+    let t = UNREAD_PREFIX.replace(title.trim(), "");
+    UNREAD_INNER.replace_all(&t, "$1").into_owned()
 }
 
 /// Drops the fragment and lowercases scheme and host.

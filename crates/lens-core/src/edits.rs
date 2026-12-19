@@ -66,6 +66,17 @@ pub fn continues(earlier: &str, later: &str) -> bool {
     a.split(' ').count() >= 8 && head(&a) == head(&b)
 }
 
+/// Whether two field keys name the same box: same app, control path and name, and the same window
+/// once unread counts are taken out of both titles (keys stored before that rule kept them).
+pub fn same_field(a: &str, b: &str) -> bool {
+    let norm = |k: &str| {
+        let p: Vec<&str> = k.splitn(4, '|').collect();
+        if p.len() < 4 { return k.to_string(); }
+        format!("{}|{}|{}|{}", p[0], crate::normalize::normalize_title(p[1]), p[2], p[3])
+    };
+    norm(a) == norm(b)
+}
+
 /// Whether a later go in the same field is the same message as an earlier one: it carries the text
 /// on, or the box still held the earlier text when the later go began (so it was never sent then).
 pub fn same_message(earlier_after: &str, later_before: &str, later_after: &str) -> bool {

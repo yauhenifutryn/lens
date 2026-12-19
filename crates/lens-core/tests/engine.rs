@@ -713,3 +713,49 @@ fn a_half_draft_emptied_after_the_full_message_went_to_another_chat_is_not_a_sen
     let sent: Vec<String> = e.store().recent_edits(0.0, 20).unwrap().into_iter().filter(|x| x.outcome == "cleared").map(|x| x.after).collect();
     assert_eq!(sent, vec!["tell him about the slides I prepared for the call".to_string()]);
 }
+
+fn slack_in(r: &FakeReader, e: &mut Engine<FakeReader>, title: &str, at: f64) {
+    r.0.borrow_mut().app = Some(chatgpt());
+    r.0.borrow_mut().window = Some(window(title, Some("app://-/index.html"), &["history"]));
+    e.on_signal(&sig(SignalKind::WindowChanged, 5, at), at);
+    e.tick(at + 0.2);
+}
+fn sent_texts(e: &Engine<FakeReader>) -> Vec<String> {
+    let mut v: Vec<(f64, String)> = e.store().recent_edits(0.0, 50).unwrap().into_iter().filter(|x| x.outcome == "cleared").map(|x| (x.updated_at, x.after)).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v.into_iter().map(|x| x.1).collect()
+}
+
+#[test]
+fn a_box_that_empties_for_a_moment_while_typing_is_not_a_send() {
+    let (_d, r, mut e) = setup();
+    slack_in(&r, &mut e, "general - Team - Slack", 100.0);
+    type_into(&mut e, &r, composer(), &[(111.0, "you can just send"), (112.0, "you can just send to me I think")]);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 113.0), 113.0);
+    // The box comes back with the text, in a window whose title now counts a new item.
+    slack_in(&r, &mut e, "general - Team - 1 new item - Slack", 113.5);
+    type_into(&mut e, &r, composer(), &[(114.0, "you can just send to me I think if"), (115.0, "you can just send to me I think if Adam goes out")]);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 116.0), 116.0);
+    e.tick(400.0);
+    assert_eq!(sent_texts(&e), vec!["you can just send to me I think if Adam goes out".to_string()]);
+}
+
+#[test]
+fn editing_a_sent_message_replaces_it_instead_of_counting_twice() {
+    let (_d, r, mut e) = setup();
+    slack_in(&r, &mut e, "general - Team - Slack", 100.0);
+    type_into(&mut e, &r, composer(), &[(111.0, "please check my notes and write too long"), (112.0, "please check my notes and write too long today")]);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 113.0), 113.0);
+    let edit_box = FocusInfo { role: "AXTextArea".into(), subrole: None, name: Some("Edit message".into()), path: "AXWindow > AXGroup > AXList > AXTextArea".into() };
+    r.0.borrow_mut().field = Some(FieldRead { focus: edit_box, value: "please check my notes and write too long today".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, 120.0), 120.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "please check my notes and write a TLDR today".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 122.0), 122.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 124.0), 124.0);
+    e.tick(400.0);
+    assert_eq!(sent_texts(&e), vec!["please check my notes and write a TLDR today".to_string()]);
+}

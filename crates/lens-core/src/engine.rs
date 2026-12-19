@@ -596,6 +596,13 @@ impl<R: Reader> Engine<R> {
                     && crate::edits::same_message(&u.after, &s.before, &s.after)));
             }
             let Some(edit_id) = self.store_edit(&s) else { continue };
+            if s.outcome == crate::edits::Outcome::Cleared && !crate::edits::is_search_field(&s.field_key) {
+                match self.store.supersede_sends(&s.field_key, &s.before, &s.after, s.updated_at, edit_id) {
+                    Ok(n) if n > 0 => self.count("typing earlier send replaced"),
+                    Ok(_) => {}
+                    Err(e) => self.log(&format!("edit store error: {e}")),
+                }
+            }
             let Some(meta) = self.sessions.remove(&s.id) else { continue };
             let app = AppInfo { pid: 0, bundle_id: meta.surface.bundle_id.clone(), name: meta.surface.app_name.clone() };
             self.event(s.updated_at, "typing_end", Some(&app), Some(meta.surface_id), None, Some(edit_id),
