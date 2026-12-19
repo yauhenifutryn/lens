@@ -463,6 +463,7 @@ impl Store {
         self.repair_superseded_seen()?;
         self.repair_fill_clears()?;
         self.repair_fill_pasted()?;
+        self.repair_moved_drafts()?;
         const KEY: &str = "repair_newline_sends_v1";
         let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
         if done.is_some() {
@@ -708,6 +709,36 @@ impl Store {
         }
         tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                    params![KEY, n.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One-time repair (2026-12-19): a half draft emptied right after its full version was sent from
+    /// another conversation of the same app (see sent_elsewhere_containing) was stored as a send.
+    fn repair_moved_drafts(&self) -> Result<()> {
+        const KEY: &str = "repair_moved_drafts_v1";
+        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT e.id, s.bundle_id, e.field_key, e.after_text, e.updated_at FROM edits e JOIN surfaces s ON s.id=e.surface_id
+             WHERE e.outcome='cleared' AND NOT EXISTS (SELECT 1 FROM events v WHERE v.edit_id=e.id AND v.kind='typing_sent_seen')",
+        )?;
+        let rows: Vec<(i64, String, String, String, f64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_>>()?;
+        drop(st);
+        let mut ids = Vec::new();
+        for (id, bundle, key, after, at) in rows {
+            if !crate::edits::is_search_field(&key) && self.sent_elsewhere_containing(&bundle, &key, &after, at)? {
+                ids.push(id);
+            }
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for &id in &ids {
+            tx.execute("UPDATE edits SET outcome='blurred' WHERE id=?1", [id])?;
+            tx.execute("UPDATE events SET detail=json_set(detail, '$.outcome', 'blurred') WHERE edit_id=?1 AND kind='typing_end'", [id])?;
+        }
+        tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![KEY, ids.len().to_string()])?;
         tx.commit()?;
         Ok(())
     }
@@ -1214,6 +1245,22 @@ impl Store {
         hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
         hits.truncate(limit.max(0) as usize);
         Ok(hits)
+    }
+
+    /// Whether a longer message containing `text` was sent from another field of the same app in
+    /// the two minutes before `at`: emptying `text` then is clearing a half draft that moved to the
+    /// right conversation, not a second send.
+    pub fn sent_elsewhere_containing(&self, bundle_id: &str, field_key: &str, text: &str, at: f64) -> Result<bool> {
+        let w = crate::edits::words(text);
+        if w.split(' ').count() < 3 {
+            return Ok(false);
+        }
+        let mut st = self.conn.prepare(
+            "SELECT e.after_text FROM edits e JOIN surfaces s ON s.id=e.surface_id
+             WHERE e.outcome='cleared' AND s.bundle_id=?1 AND e.field_key<>?2 AND e.updated_at BETWEEN ?3 - 120 AND ?3",
+        )?;
+        let rows: Vec<String> = st.query_map(params![bundle_id, field_key, at], |r| r.get(0))?.collect::<Result<_>>()?;
+        Ok(rows.iter().any(|t| { let o = crate::edits::words(t); o.len() > w.len() && format!(" {o} ").contains(&format!(" {w} ")) }))
     }
 
     /// Pages (surfaces) the user typed on since `since`: documents and chats they worked in.

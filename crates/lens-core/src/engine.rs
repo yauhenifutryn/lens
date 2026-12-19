@@ -573,6 +573,9 @@ impl<R: Reader> Engine<R> {
                 } else if crate::edits::is_gmail(&meta.surface.window_title, meta.surface.url.as_deref()) {
                     s.outcome = crate::edits::Outcome::Blurred;
                     self.count("typing clear held until seen");
+                } else if self.store.sent_elsewhere_containing(&meta.surface.bundle_id, &s.field_key, &s.after, s.updated_at).unwrap_or(false) {
+                    s.outcome = crate::edits::Outcome::Blurred;
+                    self.count("typing half draft cleared after moving");
                 }
             }
             // A box read again with text it already sent (from another tab's title, so another field

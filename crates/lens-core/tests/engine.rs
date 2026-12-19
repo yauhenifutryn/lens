@@ -682,3 +682,34 @@ fn a_re_read_that_comes_back_shorter_does_not_replace_the_longer_one() {
     assert_eq!(e.store().status().unwrap().snapshot_count, 1, "the shorter re-read is dropped");
     assert_eq!(e.store().search("middle section", 10).unwrap().len(), 1);
 }
+
+#[test]
+fn a_half_draft_emptied_after_the_full_message_went_to_another_chat_is_not_a_send() {
+    let (_d, r, mut e) = setup();
+    let chat_in = |r: &FakeReader, title: &str| {
+        r.0.borrow_mut().app = Some(chatgpt());
+        r.0.borrow_mut().window = Some(window(title, Some("app://-/index.html"), &["history"]));
+    };
+    chat_in(&r, "Chat A");
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 100.0), 100.0);
+    e.tick(100.2);
+    type_into(&mut e, &r, composer(), &[(111.0, "tell him about"), (112.0, "tell him about the slides")]);
+    // Wrong chat: the user goes to chat B and sends the whole message there.
+    chat_in(&r, "Chat B");
+    e.on_signal(&sig(SignalKind::WindowChanged, 5, 115.0), 115.0);
+    e.tick(115.2);
+    type_into(&mut e, &r, composer(), &[(121.0, "tell him about the slides I prepared"), (122.0, "tell him about the slides I prepared for the call")]);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 125.0), 125.0);
+    // Back in chat A, the half draft is emptied.
+    chat_in(&r, "Chat A");
+    e.on_signal(&sig(SignalKind::WindowChanged, 5, 130.0), 130.0);
+    e.tick(130.2);
+    r.0.borrow_mut().field = Some(FieldRead { focus: composer(), value: "tell him about the slides".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, 133.0), 133.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 135.0), 135.0);
+    e.tick(400.0);
+    let sent: Vec<String> = e.store().recent_edits(0.0, 20).unwrap().into_iter().filter(|x| x.outcome == "cleared").map(|x| x.after).collect();
+    assert_eq!(sent, vec!["tell him about the slides I prepared for the call".to_string()]);
+}
