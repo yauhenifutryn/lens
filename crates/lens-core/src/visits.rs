@@ -149,7 +149,127 @@ pub fn head_tail(text: &str, head: usize, tail_max: usize) -> String {
     format!("{top}[…]\n{}", tail(text, tail_max))
 }
 
-const STOPWORDS: &[&str] = &["the", "and", "for", "with", "that", "this", "from", "was", "are", "you", "what", "did", "not", "but", "has", "had", "have"];
+pub const STOPWORDS: &[&str] = &["the", "and", "for", "with", "that", "this", "from", "was", "are", "you", "what", "did", "not", "but", "has", "had", "have",
+    "about", "when", "where", "which", "who", "how", "why", "into", "over", "there", "their", "they", "them", "were", "been", "its", "our", "your",
+    "can", "will", "would", "should", "could", "any", "all", "some", "out", "who", "him", "her", "his", "she", "then", "than", "also", "just"];
+
+/// Lowercase with common Latin diacritics removed (Polish, German, French...), for matching words
+/// the way the search index does.
+pub fn fold(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).map(|c| match c {
+        'ą' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'ć' | 'ç' | 'č' => 'c',
+        'ę' | 'è' | 'é' | 'ê' | 'ë' | 'ě' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ł' => 'l',
+        'ń' | 'ñ' | 'ň' => 'n',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
+        'ś' | 'š' => 's',
+        'ù' | 'ú' | 'û' | 'ü' | 'ů' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        'ř' => 'r',
+        c => c,
+    }).collect()
+}
+
+/// How much of a word to keep so other forms of it still match (faktura, fakturę, fakturami;
+/// invoice, invoices): short words and words with digits are kept whole.
+pub fn stem_len(word: &str) -> usize {
+    let n = word.chars().count();
+    if word.chars().any(|c| c.is_ascii_digit()) {
+        return n;
+    }
+    match n {
+        0..=4 => n,
+        5 => 4,
+        6..=8 => 5,
+        _ => n - 3,
+    }
+}
+
+/// The query's words as (folded stem, is prefix): what a word in the text must start with (or equal).
+pub fn query_stems(query: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for w in query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        let f = fold(w);
+        let k = stem_len(&f);
+        let stem: String = f.chars().take(k).collect();
+        let item = (stem, k < f.chars().count());
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// The part of `text` (about `max` characters, on word boundaries, "…" where clipped) with the most
+/// of the query's words close together; any form of a word counts. None when no word occurs.
+pub fn passage(text: &str, query: &str, max: usize) -> Option<String> {
+    let mut stems = query_stems(query);
+    let content: Vec<(String, bool)> = stems.iter().filter(|(s, _)| s.chars().count() >= 3 && !STOPWORDS.contains(&s.as_str())).cloned().collect();
+    if !content.is_empty() {
+        stems = content;
+    }
+    if stems.is_empty() {
+        return None;
+    }
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = flat.chars().collect();
+    // Words as (start char, end char, which query word it matches).
+    let mut words: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_alphanumeric() {
+            let a = i;
+            while i < chars.len() && chars[i].is_alphanumeric() {
+                i += 1;
+            }
+            let w = fold(&chars[a..i].iter().collect::<String>());
+            let m = stems.iter().position(|(s, prefix)| if *prefix { w.starts_with(s.as_str()) } else { w == *s });
+            words.push((a, i, m));
+        } else {
+            i += 1;
+        }
+    }
+    let hits: Vec<&(usize, usize, Option<usize>)> = words.iter().filter(|w| w.2.is_some()).collect();
+    if hits.is_empty() {
+        return None;
+    }
+    // The densest window: most distinct query words starting within `max` chars, then most matches.
+    let mut best = (0usize, 0usize, 0usize, 0usize); // (distinct, count, first start, last end)
+    for (j, h) in hits.iter().enumerate() {
+        let mut seen = vec![false; stems.len()];
+        let (mut count, mut end) = (0, h.1);
+        for g in hits[j..].iter().take_while(|g| g.1 <= h.0 + max) {
+            seen[g.2.unwrap_or(0)] = true;
+            count += 1;
+            end = g.1;
+        }
+        let distinct = seen.iter().filter(|x| **x).count();
+        if (distinct, count) > (best.0, best.1) {
+            best = (distinct, count, h.0, end);
+        }
+    }
+    // Centre the matched span in the window, then snap to word boundaries.
+    let span = best.3 - best.2;
+    let pad = max.saturating_sub(span) / 2;
+    let mut a = best.2.saturating_sub(pad);
+    let mut b = (a + max).min(chars.len());
+    a = b.saturating_sub(max).min(a);
+    if a > 0 {
+        while a < best.2 && chars[a - 1].is_alphanumeric() {
+            a += 1;
+        }
+    }
+    if b < chars.len() {
+        while b > best.3 && chars[b].is_alphanumeric() {
+            b -= 1;
+        }
+    }
+    let body: String = chars[a..b].iter().collect::<String>().trim().to_string();
+    Some(format!("{}{}{}", if a > 0 { "…" } else { "" }, body, if b < chars.len() { "…" } else { "" }))
+}
 
 /// The lines of `text` that contain `query` as a phrase or, when the phrase is not there, any of its
 /// words (any case; words of 3+ letters, common words left out), each with `context` lines either

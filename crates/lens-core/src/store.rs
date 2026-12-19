@@ -176,6 +176,13 @@ pub struct SearchHit {
     /// Typing hits: the text typed (clipped) and the session outcome.
     pub text: Option<String>,
     pub outcome: Option<String>,
+    /// How the words matched: "exact" (every word), "word_forms" (every word, some in another
+    /// form) or "some_words" (most of the words).
+    pub matched: String,
+    /// Snapshots of this page that match (one hit stands for all of them; first/last seen span them).
+    pub versions: i64,
+    #[serde(skip)]
+    pub surface_id: Option<i64>,
 }
 
 /// Narrows `Store::search_with`. App names match in any case.
@@ -186,6 +193,8 @@ pub struct SearchFilter {
     pub until: Option<f64>,
     /// Newest first instead of best match first.
     pub newest_first: bool,
+    /// Only pages on this site or its subdomains (e.g. "viktor.com").
+    pub domain: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -211,6 +220,58 @@ pub fn fts_query(input: &str) -> Option<String> {
         })
         .collect();
     (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+/// The FTS queries to try in turn for free text, with what each match means: every word as typed;
+/// every word in any form (long words cut to a stem, so Polish endings and plurals match); and for
+/// three or more content words, most of them in any form.
+pub fn fts_query_tiers(input: &str) -> Vec<(&'static str, String)> {
+    let Some(exact) = fts_query(input) else { return vec![] };
+    let mut tiers = vec![("exact", exact.clone())];
+    let words: Vec<String> = input.split(|c: char| !(c.is_alphanumeric() || c == '*')).filter(|w| !w.replace('*', "").is_empty()).map(str::to_string).collect();
+    let form = |w: &str| -> String {
+        let bare = w.replace('*', "");
+        let lower = bare.to_lowercase();
+        let k = crate::visits::stem_len(&lower);
+        if w.ends_with('*') || k < lower.chars().count() {
+            format!("\"{}\"*", lower.chars().take(k).collect::<String>())
+        } else {
+            format!("\"{bare}\"")
+        }
+    };
+    let forms = words.iter().map(|w| form(w)).collect::<Vec<_>>().join(" ");
+    if forms != exact {
+        tiers.push(("word_forms", forms));
+    }
+    let mut content: Vec<&String> = words.iter()
+        .filter(|w| w.chars().count() >= 3 && !crate::visits::STOPWORDS.contains(&w.to_lowercase().as_str())).collect();
+    if content.len() >= 3 {
+        // At most 8 words (the longest), any 60% of them.
+        content.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
+        content.truncate(8);
+        let n = content.len();
+        let k = (n * 3).div_ceil(5);
+        let mut groups = Vec::new();
+        for mask in 0u32..(1 << n) {
+            if mask.count_ones() as usize == k {
+                let g: Vec<String> = (0..n).filter(|i| mask & (1 << i) != 0).map(|i| form(content[i])).collect();
+                groups.push(format!("({})", g.join(" ")));
+            }
+        }
+        tiers.push(("some_words", groups.join(" OR ")));
+    }
+    tiers
+}
+
+/// Two snapshot hits are the same page: one surface, or the same app, title and address.
+fn same_page(a: &SearchHit, b: &SearchHit) -> bool {
+    a.surface_id == b.surface_id || (a.app_name == b.app_name && a.window_title == b.window_title && a.url == b.url)
+}
+
+/// Whether `url` is on `domain` or one of its subdomains.
+pub fn on_domain(url: Option<&str>, domain: &str) -> bool {
+    let d = domain.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").trim_end_matches('/').to_lowercase();
+    url.and_then(crate::visits::domain).is_some_and(|h| { let h = h.to_lowercase(); h == d || h.ends_with(&format!(".{d}")) })
 }
 
 pub struct Store {
@@ -1090,7 +1151,7 @@ impl Store {
         let q = q.join(" OR ");
         let hit = |kind: HitKind| {
             move |r: &Row| -> rusqlite::Result<SearchHit> {
-                Ok(SearchHit { kind, id: r.get(0)?, app_name: r.get(1)?, window_title: r.get(2)?, url: r.get(3)?, last_seen: r.get(4)?, snippet: r.get(5)?, rank: r.get(6)?, text: None, outcome: None, first_seen: r.get(4)? })
+                Ok(SearchHit { kind, id: r.get(0)?, app_name: r.get(1)?, window_title: r.get(2)?, url: r.get(3)?, last_seen: r.get(4)?, snippet: r.get(5)?, rank: r.get(6)?, text: None, outcome: None, first_seen: r.get(4)?, matched: "some_words".into(), versions: 1, surface_id: None })
             }
         };
         let mut st = self.conn.prepare(
@@ -1118,13 +1179,40 @@ impl Store {
         self.search_with(query, &SearchFilter::default(), limit)
     }
 
-    /// Full-text search over window text and typing, narrowed by app and time, best match or newest
-    /// first. Typing hits carry the typed text and the outcome.
+    /// Full-text search over window text and typing, narrowed by app, site and time, best match or
+    /// newest first. Tries every word as typed, then other word forms, then most of the words (see
+    /// `fts_query_tiers`), until there are enough hits; each hit says how it matched. A page seen
+    /// many times is one hit (its best snapshot) with `versions`. Typing hits carry the typed text and
+    /// the outcome.
     pub fn search_with(&self, query: &str, f: &SearchFilter, limit: i64) -> Result<Vec<SearchHit>> {
-        let Some(q) = fts_query(query) else { return Ok(vec![]) };
+        let limit = limit.max(0) as usize;
+        let enough = limit.min(8);
+        let mut out: Vec<SearchHit> = Vec::new();
+        for (matched, q) in fts_query_tiers(query) {
+            let before = out.len();
+            for h in self.search_tier(&q, matched, f, limit)? {
+                let dup = out.iter().any(|o| (o.kind == h.kind && o.id == h.id)
+                    || (h.kind == HitKind::Snapshot && o.kind == HitKind::Snapshot && same_page(o, &h)));
+                if !dup {
+                    out.push(h);
+                }
+            }
+            if out.len() >= enough || (f.newest_first && out.len() > before) {
+                break;
+            }
+        }
+        if f.newest_first {
+            out.sort_by(|a, b| b.last_seen.total_cmp(&a.last_seen));
+        }
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    fn search_tier(&self, q: &str, matched: &str, f: &SearchFilter, limit: usize) -> Result<Vec<SearchHit>> {
         let (since, until) = (f.since.unwrap_or(f64::MIN), f.until.unwrap_or(f64::MAX));
-        // Fetch more than asked when filtering, so the best matches inside the filter are not cut early.
-        let fetch = if f.app.is_some() || f.since.is_some() || f.until.is_some() || f.newest_first { limit.max(1) * 20 } else { limit };
+        // Fetch well past the limit: many snapshots fold into one page, and filters drop some.
+        let filtered = f.app.is_some() || f.since.is_some() || f.until.is_some() || f.newest_first || f.domain.is_some();
+        let fetch = (limit.max(1) * if filtered { 40 } else { 10 }).max(100) as i64;
         let hit = |kind: HitKind| {
             move |r: &Row| -> rusqlite::Result<SearchHit> {
                 let text: Option<String> = r.get(7)?;
@@ -1140,35 +1228,69 @@ impl Store {
                     text: text.map(|t| if t.chars().count() > 600 { format!("{}…", t.chars().take(600).collect::<String>()) } else { t }),
                     outcome: r.get(8)?,
                     first_seen: r.get(9)?,
+                    matched: matched.to_string(),
+                    versions: 1,
+                    surface_id: r.get(10)?,
                 })
             }
         };
         let order = if f.newest_first { "n.last_seen_at DESC" } else { "rank" };
+        // bm25 (lower is better) nudged by how long the page was in view: read pages over glimpses.
         let mut st = self.conn.prepare(&format!(
             "SELECT n.id, s.app_name, s.window_title, s.url, n.last_seen_at,
-               snippet(snapshots_fts, -1, '[', ']', '…', 14), bm25(snapshots_fts, 1.0, 2.0, 1.0, 1.0) AS rank, NULL, NULL, n.first_seen_at
+               snippet(snapshots_fts, -1, '[', ']', '…', 14),
+               bm25(snapshots_fts, 1.0, 2.0, 1.0, 1.0) * (1.0 + 0.2 * n.duration_s / (n.duration_s + 60.0)) AS rank,
+               NULL, NULL, n.first_seen_at, n.surface_id
              FROM snapshots_fts JOIN snapshots n ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
              WHERE snapshots_fts MATCH ?1 AND (?3 IS NULL OR lower(s.app_name)=lower(?3))
                AND n.last_seen_at >= ?4 AND n.first_seen_at <= ?5
              ORDER BY {order} LIMIT ?2"))?;
-        let mut hits: Vec<SearchHit> = st.query_map(params![q, fetch, f.app, since, until], hit(HitKind::Snapshot))?.collect::<Result<_>>()?;
+        let mut snaps: Vec<SearchHit> = st.query_map(params![q, fetch, f.app, since, until], hit(HitKind::Snapshot))?.collect::<Result<_>>()?;
         let order = if f.newest_first { "e.updated_at DESC" } else { "rank" };
         let mut st = self.conn.prepare(&format!(
             "SELECT e.id, s.app_name, s.window_title, s.url, e.updated_at,
-               snippet(edits_fts, -1, '[', ']', '…', 14), bm25(edits_fts) AS rank, e.after_text, e.outcome, e.started_at
+               snippet(edits_fts, -1, '[', ']', '…', 14), bm25(edits_fts) AS rank, e.after_text, e.outcome, e.started_at, e.surface_id
              FROM edits_fts JOIN edits e ON e.id=edits_fts.rowid JOIN surfaces s ON s.id=e.surface_id
              WHERE edits_fts MATCH ?1 AND (?3 IS NULL OR lower(s.app_name)=lower(?3))
                AND e.updated_at >= ?4 AND e.started_at <= ?5
              ORDER BY {order} LIMIT ?2"))?;
-        hits.extend(st.query_map(params![q, fetch, f.app, since, until], hit(HitKind::Edit))?.collect::<Result<Vec<_>>>()?);
-        hits.retain(|h| h.kind != HitKind::Edit || self.edit(h.id).ok().flatten().is_some());
+        let mut edits: Vec<SearchHit> = st.query_map(params![q, fetch, f.app, since, until], hit(HitKind::Edit))?.collect::<Result<_>>()?;
+        edits.retain(|h| self.edit(h.id).ok().flatten().is_some());
+        if let Some(d) = &f.domain {
+            snaps.retain(|h| on_domain(h.url.as_deref(), d));
+            edits.retain(|h| on_domain(h.url.as_deref(), d));
+        }
+        // One hit per page: its best (or newest) snapshot, spanning every matching snapshot of it.
+        let mut pages: Vec<SearchHit> = Vec::new();
+        for h in snaps {
+            if !pages.iter().any(|p| same_page(p, &h)) {
+                pages.push(h);
+            }
+            if pages.len() >= limit {
+                break;
+            }
+        }
+        let mut span = self.conn.prepare(
+            "SELECT count(*), min(n.first_seen_at), max(n.last_seen_at)
+             FROM snapshots_fts JOIN snapshots n ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
+             WHERE snapshots_fts MATCH ?1 AND (n.surface_id=?2 OR (s.app_name=?5 AND s.window_title=?6 AND s.url IS ?7))
+               AND n.last_seen_at >= ?3 AND n.first_seen_at <= ?4",
+        )?;
+        for p in &mut pages {
+            let (n, a, b): (i64, Option<f64>, Option<f64>) = span.query_row(
+                params![q, p.surface_id, since, until, p.app_name, p.window_title, p.url], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            p.versions = n.max(1);
+            p.first_seen = a.unwrap_or(p.first_seen);
+            p.last_seen = b.unwrap_or(p.last_seen);
+        }
+        let mut hits = pages;
+        hits.extend(edits);
         if f.newest_first {
             hits.sort_by(|a, b| b.last_seen.total_cmp(&a.last_seen));
         } else {
-            // bm25 is lower-is-better; the two indexes score on the same scale, close enough to interleave.
+            // bm25 from the two indexes is on the same scale, close enough to interleave.
             hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
         }
-        hits.truncate(limit.max(0) as usize);
         Ok(hits)
     }
 

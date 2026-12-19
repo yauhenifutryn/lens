@@ -58,6 +58,25 @@ pub fn clean_text(s: &Store, cache: &mut std::collections::HashMap<String, lens_
     bp.strip(text)
 }
 
+/// Why a search found nothing: the filters (no records for that app, site or time at all) or the words.
+fn search_hint(s: &Store, query: &str, f: &SearchFilter) -> String {
+    let unfiltered = SearchFilter::default();
+    let anywhere = s.search_with(query, &unfiltered, 1).map(|h| !h.is_empty()).unwrap_or(false);
+    let mut parts = Vec::new();
+    if let Some(app) = &f.app {
+        let any = s.session(app, f.since.unwrap_or(0.0), f.until.unwrap_or(lens_core::now()), 1).map(|r| !r.is_empty()).unwrap_or(false);
+        if !any {
+            parts.push(format!("no records at all for app '{app}' in that time; check the app name with recent_activity or timeline"));
+        }
+    }
+    if anywhere {
+        parts.push("these words occur outside the filters: widen app, domain, since or until".to_string());
+    } else {
+        parts.push("no match for these words anywhere, in any form: try one distinctive word, a name, or a different wording".to_string());
+    }
+    parts.join("; ")
+}
+
 /// Serializes a tool result and appends one line to the daemon log: tool name, time, size, and
 /// the error if any. Never arguments or content, so the log shows which client used Lens and how.
 fn out(tool: &str, started: std::time::Instant, v: Result<Value, String>) -> String {
@@ -186,10 +205,12 @@ fn typing_groups(edits: &[EditRow], sent_max: usize, other_max: usize) -> Value 
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SearchArgs {
-    #[schemars(description = "Words to find (full-text; all words must match)")]
+    #[schemars(description = "Words to find. Every word is tried first, then other forms of the words (plural, Polish endings), then most of the words; each hit says how it matched")]
     pub query: String,
-    #[schemars(description = "Max results, default 10")]
+    #[schemars(description = "Max results, default 20, at most 30")]
     pub limit: Option<i64>,
+    #[schemars(description = "Only pages on this site or its subdomains, e.g. 'viktor.com', 'mail.google.com'")]
+    pub domain: Option<String>,
     #[schemars(description = "Only this app, any case (e.g. 'slack', 'Google Chrome')")]
     pub app: Option<String>,
     #[schemars(description = "Only hits on screen or typed at or after this local time ('2026-12-07 09:30', '09:30' for today, or 'today' / 'yesterday')")]
@@ -455,8 +476,12 @@ actually on screen; reading the session beats searching when you know the time a
         })())
     }
 
-    #[tool(description = "Search the user's own screen history in Lens (everything they saw or typed on their Mac, all history) for a topic, person, phrase, page or message. Narrow with app, since, until; sort='newest' for the latest mention. The best snapshot hits include an excerpt (the lines around the \
-match); open get_snapshot (around= the same words) for more; typing hits (kind edit) give the typed text and status (sent or not sent). Open get_snapshot before quoting.")]
+    #[tool(description = "Search the user's own screen history in Lens (everything they saw or typed on their Mac, all history) for a topic, person, phrase, page or message. \
+Matching is forgiving: every word first, then other forms of the words, then most of the words (each hit's `matched` says which). \
+One hit per page or window: `versions` is how many snapshots of it matched, and first_seen/last_seen span them. \
+Every hit has a `passage` (the part of the text with the most query words). Narrow with app, domain, since, until; \
+sort='newest' for the latest mention. Typing hits (kind edit) give the typed text and status (sent or not sent). \
+For a long page or document, open get_snapshot with around= the same words; before quoting, open get_snapshot.")]
     fn search_memory(&self, Parameters(a): Parameters<SearchArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("search_memory", t0, (|| {
@@ -465,27 +490,36 @@ match); open get_snapshot (around= the same words) for more; typing hits (kind e
                 since: a.since.as_deref().map(parse_local).transpose()?,
                 until: a.until.as_deref().map(parse_end).transpose()?,
                 newest_first: a.sort.as_deref().is_some_and(|x| x.eq_ignore_ascii_case("newest")),
+                domain: a.domain.clone().filter(|x| !x.trim().is_empty()),
             };
             let s = store()?;
-            let hits = s.search_with(&a.query, &f, a.limit.unwrap_or(10).clamp(1, 50)).map_err(|e| e.to_string())?;
+            let hits = s.search_with(&a.query, &f, a.limit.unwrap_or(20).clamp(1, 30)).map_err(|e| e.to_string())?;
+            if hits.is_empty() {
+                return Ok(json!({ "hits": [], "hint": search_hint(&s, &a.query, &f) }));
+            }
             let mut chrome = std::collections::HashMap::new();
-            Ok(json!(hits.iter().enumerate().map(|(i, h)| {
+            Ok(json!({ "hits": hits.iter().map(|h| {
                 let mut v = json!({ "kind": h.kind, "id": h.id, "app": h.app_name, "title": h.window_title,
-                    "url": h.url, "first_seen": when(h.first_seen), "last_seen": when(h.last_seen), "snippet": h.snippet });
-                // The lines around the match for the best hits, so the first call already shows the evidence.
-                if i < 6 && h.outcome.is_none()
-                    && let Ok(Some(x)) = s.snapshot(h.id)
-                    && let Some(ex) = lens_core::visits::around(&clean_text(&s, &mut chrome, &x.app_name, &x.text), &a.query, 3)
-                {
-                    v["excerpt"] = json!(clip(&ex, 900));
+                    "url": h.url, "first_seen": when(h.first_seen), "last_seen": when(h.last_seen) });
+                if h.matched != "exact" {
+                    v["matched"] = json!(h.matched);
+                }
+                if h.versions > 1 {
+                    v["versions"] = json!(h.versions);
                 }
                 if let Some(o) = &h.outcome {
                     v["edit_id"] = json!(h.id);
                     v["status"] = json!(status(o));
                     v["typed"] = json!(h.text);
+                } else if let Ok(Some(x)) = s.snapshot(h.id)
+                    && let Some(p) = lens_core::visits::passage(&clean_text(&s, &mut chrome, &x.app_name, &x.text), &a.query, 450)
+                {
+                    v["passage"] = json!(p);
+                } else {
+                    v["snippet"] = json!(h.snippet);
                 }
                 v
-            }).collect::<Vec<_>>()))
+            }).collect::<Vec<_>>() }))
         })())
     }
 

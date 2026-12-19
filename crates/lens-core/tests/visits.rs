@@ -118,3 +118,16 @@ fn new_lines_drop_what_the_previous_snapshot_already_showed() {
     assert_eq!(new_lines(prev, next), "Anna: the room is booked");
     assert_eq!(new_lines(prev, prev), "");
 }
+
+#[test]
+fn a_passage_is_centred_on_the_densest_match() {
+    use lens_core::visits::passage;
+    let filler = "lorem ipsum dolor sit amet ".repeat(40);
+    let text = format!("{filler}the invoice total was 3901 PLN for November{filler}");
+    let p = passage(&text, "invoice november total", 200).unwrap();
+    assert!(p.contains("invoice total was 3901 PLN for November"), "{p}");
+    assert!(p.chars().count() <= 204, "{}", p.chars().count());
+    assert!(p.starts_with('…') && p.ends_with('…'));
+    assert!(passage(&text, "faktura", 200).is_none());
+    assert!(passage("Faktura nr 12", "fakturę", 200).is_some(), "word forms count");
+}

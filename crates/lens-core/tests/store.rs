@@ -503,3 +503,48 @@ fn drafts_are_paired_with_what_was_finally_sent() {
     assert_eq!(pairs[1].hint, "tell him slides");
     assert_eq!(pairs[1].final_text, "Hi Ryan, slides are ready for later");
 }
+
+#[test]
+fn search_finds_other_word_forms() {
+    let (_d, mut s) = temp_store();
+    s.record_snapshot(&input("Faktura nr 12 za listopad, do zapłaty 3901 PLN", "Faktury", ""), 100.0).unwrap();
+    let hits = s.search("fakturę listopad", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].matched, "word_forms");
+    assert_eq!(s.search("faktura listopad", 10).unwrap()[0].matched, "exact");
+}
+
+#[test]
+fn search_with_an_extra_word_still_finds_the_page() {
+    let (_d, mut s) = temp_store();
+    s.record_snapshot(&input("Board meeting notes for Monday: budget and venue", "Board notes", ""), 100.0).unwrap();
+    s.record_snapshot(&input("Grocery list: milk, bread", "Groceries", ""), 100.0).unwrap();
+    let hits = s.search("board meeting notes agenda", 10).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].matched, "some_words");
+    assert!(s.search("private stuff", 10).unwrap().is_empty(), "two-word queries need every word");
+}
+
+#[test]
+fn search_returns_one_hit_per_page_with_its_versions() {
+    let (_d, mut s) = temp_store();
+    for i in 0..5 {
+        s.record_snapshot(&input(&format!("Viktor launch case, draft {i}"), "Launch case", ""), 100.0 + i as f64 * 100.0).unwrap();
+    }
+    s.record_snapshot(&input("Viktor changelog notes", "Changelog", ""), 50.0).unwrap();
+    let hits = s.search("viktor", 10).unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let case = hits.iter().find(|h| h.window_title == "Launch case").unwrap();
+    assert_eq!(case.versions, 5);
+    assert!(case.last_seen >= 500.0 && case.first_seen <= 100.0);
+}
+
+#[test]
+fn search_narrows_to_a_site() {
+    let (_d, mut s) = temp_store();
+    s.record_snapshot(&input_on("pricing plans page", surface("Pricing", Some("https://www.viktor.com/pricing"), "com.apple.Safari"), ""), 100.0).unwrap();
+    s.record_snapshot(&input_on("pricing discussion", surface("Notes", Some("https://github.com/x"), "com.apple.Safari"), ""), 100.0).unwrap();
+    let f = SearchFilter { domain: Some("viktor.com".into()), ..Default::default() };
+    let hits = s.search_with("pricing", &f, 10).unwrap();
+    assert_eq!(hits.iter().map(|h| h.window_title.as_str()).collect::<Vec<_>>(), vec!["Pricing"]);
+}
