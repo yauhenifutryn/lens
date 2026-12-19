@@ -41,6 +41,9 @@ pub struct WindowRead {
     pub is_private: bool,
     pub node_count: usize,
     pub truncated: bool,
+    /// The walk stopped because its time ran out (a slow or still-building page), not at a size
+    /// cap: a later read with more time can get the rest.
+    pub timed_out: bool,
     pub elapsed_ms: f64,
     /// The browser reports the page as still loading (half-built content).
     pub loading: bool,

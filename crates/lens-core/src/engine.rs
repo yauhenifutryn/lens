@@ -48,6 +48,8 @@ pub type Logger = Box<dyn FnMut(&str)>;
 /// How long to wait for a loading page before storing it anyway, and how often to look again.
 const LOADING_WAIT: f64 = 3.0;
 const LOADING_RETRY: f64 = 0.4;
+/// How many reads with twice the time a window whose walk ran out of time gets.
+const SLOW_REREADS: u32 = 3;
 
 pub struct Engine<R: Reader> {
     reader: R,
@@ -70,6 +72,9 @@ pub struct Engine<R: Reader> {
     paused_reason: Option<&'static str>,
     /// When the browser first reported the current page as still loading.
     loading_since: Option<f64>,
+    /// The last stored read whose walk ran out of time: (bundle id, title, chars stored, re-reads
+    /// so far). The next reads of that app get twice the time, at most SLOW_REREADS times.
+    slow_window: Option<(String, String, usize, u32)>,
     /// Set by the person (menu bar "Pause capture"); checked before every read.
     user_paused: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     fill_marks: Option<std::sync::Arc<crate::fill::FillMarks>>,
@@ -102,6 +107,7 @@ impl<R: Reader> Engine<R> {
             current: None,
             paused_reason: None,
             loading_since: None,
+            slow_window: None,
             user_paused: None,
             fill_marks: None,
             surface_by_pid: HashMap::new(),
@@ -278,7 +284,11 @@ impl<R: Reader> Engine<R> {
             // The person left about `idle` seconds ago: dwell ends then, the event is logged now.
             return self.pause("user idle", now, now - idle, Some(&app));
         }
-        let limits = self.settings.limits();
+        let mut limits = self.settings.limits();
+        let slow = self.slow_window.clone().filter(|w| w.0 == app.bundle_id && w.3 < SLOW_REREADS);
+        if slow.is_some() {
+            limits.budget_ms *= 2.0;
+        }
         let Some(read) = self.reader.read_window(&app, &limits) else {
             self.count("skip: no window");
             return;
@@ -328,6 +338,20 @@ impl<R: Reader> Engine<R> {
             self.count("skip: empty text");
             return;
         }
+        // A re-read of a window whose walk ran out of time: keep whichever read got more.
+        let chars = text.chars().count();
+        if let Some((_, title, stored, tries)) = slow.as_ref().filter(|w| w.1 == read.title)
+            && chars < *stored
+        {
+            self.count("skip: shorter re-read");
+            self.slow_window = Some((app.bundle_id.clone(), title.clone(), *stored, tries + 1));
+            return;
+        }
+        self.slow_window = match (read.timed_out, slow.filter(|w| w.1 == read.title)) {
+            (true, Some((b, t, _, tries))) => Some((b, t, chars, tries + 1)),
+            (true, None) => Some((app.bundle_id.clone(), read.title.clone(), chars, 0)),
+            (false, _) => None,
+        };
         let (hash_base, _) = self.redact(&clean_lines(&read.lines_without_focused));
         let focused_name = read.focused.as_ref().and_then(|f| f.name.as_deref()).map(|n| self.redact(n).0);
 

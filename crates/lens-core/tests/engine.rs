@@ -14,6 +14,7 @@ struct Fake {
     field: Option<FieldRead>,
     idle: f64,
     mic: bool,
+    budgets: Vec<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -23,7 +24,8 @@ impl Reader for FakeReader {
     fn frontmost(&self) -> Option<AppInfo> {
         self.0.borrow().app.clone()
     }
-    fn read_window(&self, _app: &AppInfo, _limits: &Limits) -> Option<WindowRead> {
+    fn read_window(&self, _app: &AppInfo, limits: &Limits) -> Option<WindowRead> {
+        self.0.borrow_mut().budgets.push(limits.budget_ms);
         self.0.borrow().window.clone()
     }
     fn focused_field(&self, _app: &AppInfo) -> Option<FieldRead> {
@@ -642,4 +644,41 @@ fn the_same_sent_text_read_again_in_another_field_is_not_a_second_send() {
     e.tick(150.2);
     let sent: Vec<String> = e.store().recent_edits(0.0, 10).unwrap().into_iter().filter(|x| x.outcome == "cleared").map(|x| x.window_title).collect();
     assert_eq!(sent, vec!["Meet - Board".to_string()], "one send, in the window it was typed in");
+}
+
+#[test]
+fn a_walk_cut_by_the_time_budget_is_read_again_with_more_time() {
+    let (_d, r, mut e) = setup();
+    let mut w = window("Long doc", Some("https://docs.example/d"), &["Introduction part"]);
+    w.timed_out = true;
+    w.truncated = true;
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(w);
+    e.on_signal(&sig(SignalKind::TitleChanged, 1, 100.0), 100.0);
+    e.tick(100.2);
+    // The next read of the same window gets twice the time and finds the rest.
+    r.0.borrow_mut().window = Some(window("Long doc", Some("https://docs.example/d"), &["Introduction part", "Conclusion with the budget numbers"]));
+    e.tick(101.8);
+    e.tick(103.4);
+    let b = r.0.borrow().budgets.clone();
+    assert_eq!(b.len(), 3, "{b:?}");
+    assert!((b[1] - 2.0 * b[0]).abs() < 1e-9 && (b[2] - b[0]).abs() < 1e-9, "{b:?}");
+    assert_eq!(e.store().search("conclusion budget", 10).unwrap().len(), 1);
+}
+
+#[test]
+fn a_re_read_that_comes_back_shorter_does_not_replace_the_longer_one() {
+    let (_d, r, mut e) = setup();
+    let mut w = window("Long doc", Some("https://docs.example/d"), &["Introduction part", "Middle section text"]);
+    w.timed_out = true;
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(w);
+    e.on_signal(&sig(SignalKind::TitleChanged, 1, 100.0), 100.0);
+    e.tick(100.2);
+    let mut short = window("Long doc", Some("https://docs.example/d"), &["Intro"]);
+    short.timed_out = true;
+    r.0.borrow_mut().window = Some(short);
+    e.tick(101.8);
+    assert_eq!(e.store().status().unwrap().snapshot_count, 1, "the shorter re-read is dropped");
+    assert_eq!(e.store().search("middle section", 10).unwrap().len(), 1);
 }

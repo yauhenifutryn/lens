@@ -235,6 +235,7 @@ impl MacReader {
             }
             if r.node_count % 50 == 0 && start.elapsed().as_secs_f64() * 1000.0 > limits.budget_ms {
                 r.truncated = true;
+                r.timed_out = true;
                 break;
             }
             let v = ax::many(&el, &self.names.walk);
