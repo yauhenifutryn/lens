@@ -328,6 +328,38 @@ pub fn day_view(d: NaiveDate) -> Result<Value, String> {
     }))
 }
 
+/// The user's voice note: rules about how they write to people, distilled by the summary model
+/// from the last 30 days of drafts they edited before sending. Rewritten when there are new
+/// pairs (3 at least), never once the user has edited the note themself (clearing it hands it back).
+pub fn voice_note(force: bool) -> Result<Option<String>, String> {
+    let s = store()?;
+    let meta = s.status().map_err(|e| e.to_string())?.meta;
+    let current = meta.get("voice_note").cloned().filter(|n| !n.trim().is_empty());
+    if meta.get("voice_note_by_user").is_some_and(|v| v == "true") {
+        return Ok(current);
+    }
+    let now = lens_core::now();
+    let pairs: Vec<(String, String)> = s.draft_pairs(now - 30.0 * 86400.0, now, 500).map_err(|e| e.to_string())?.into_iter()
+        .filter(|p| p.status == "sent" && p.edited && lens_core::fill::audience(&p.app_name, p.url.as_deref()) == "people")
+        .take(40).map(|p| (p.draft, p.final_text)).collect();
+    if pairs.len() < 3 || (!force && meta.get("voice_note_pairs").is_some_and(|n| *n == pairs.len().to_string())) {
+        return Ok(current);
+    }
+    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fill = ready()?;
+    let (body, ms) = crate::openai::post(&lens_core::fill::voice_messages(&lens_core::fill::voice_input(&pairs)), &fill)?;
+    let note = body["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().replace('\u{2014}', ",");
+    if note.is_empty() {
+        return Err("the model returned no voice note".into());
+    }
+    let w = lens_core::store::Store::open(&Paths::database()).map_err(|e| e.to_string())?;
+    for (k, v) in [("voice_note", note.as_str()), ("voice_note_at", &now.to_string()), ("voice_note_pairs", &pairs.len().to_string())] {
+        w.set_meta(k, v).map_err(|e| e.to_string())?;
+    }
+    log_line(&format!("voice note ok {ms}ms from {} pairs", pairs.len()));
+    Ok(Some(note))
+}
+
 /// Writes summaries for finished hours of today and yesterday, then their day summaries, every
 /// few minutes while `dashboard.backgroundSummaries` is on. A failing hour is tried at most three times.
 pub fn run_background(stop: &'static std::sync::atomic::AtomicBool) {
@@ -340,6 +372,9 @@ pub fn run_background(stop: &'static std::sync::atomic::AtomicBool) {
                 if let Err(e) = background_day(d, &mut failures) {
                     log_line(&format!("digest background {}: {e}", day_key(d)));
                 }
+            }
+            if let Err(e) = voice_note(false) {
+                log_line(&format!("voice note: {e}"));
             }
         }
         for _ in 0..300 {

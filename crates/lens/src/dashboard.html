@@ -321,6 +321,24 @@ async function health(v){
   if(!s.mcp_calls.length)b.append(el('div','err','No calls yet'));
   s.mcp_calls.slice(0,20).forEach(c=>l.append(el('span',null,c.at.slice(5,16).replace('-','/')),el('span',null,c.tool+(c.ok?' · '+c.ms+' ms':' · error'))));
   b.append(l);g.append(a,b);v.append(g);
+  voiceCard(v);
+}
+
+// The voice note Lens learned from drafts the user edited, editable here, and what became of drafts.
+async function voiceCard(v){
+  let r;try{r=await api('/api/voice')}catch(e){return}
+  const c=el('div','card');c.append(el('h2',null,'Your voice'));
+  const st=r.stats||{},kv=el('div','kv');
+  const add=(k,val)=>kv.append(el('span',null,k),el('span',null,val));
+  add('Lens drafts, 30 days',String(st.lens_drafts||0));
+  add('Sent as written',String(st.sent_as_is||0));add('Edited, then sent',String(st.edited_sent||0));add('Not sent',String(st.not_sent||0));
+  add('Words changed when sent',Math.round((st.mean_edit_ratio||0)*100)+'%');
+  c.append(kv);
+  c.append(el('div','sub',r.by_user?'Your own note: Lens will not rewrite it. Clear it to let Lens learn again.':
+    r.note?'Learned from drafts you edited'+(r.at?' ('+r.at.slice(0,16)+')':'')+'. Edit it to make it yours.':'Lens writes this once you have edited and sent 3 of its drafts to people.'));
+  const t=el('textarea');t.value=r.note||'';t.rows=6;t.style.width='100%';t.setAttribute('aria-label','Voice note');
+  const b=el('button','nav','Save');b.onclick=async()=>{b.disabled=true;try{await api('/api/voice',{method:'POST',headers:{'X-Lens':'1','Content-Type':'application/json'},body:JSON.stringify({note:t.value})});render()}catch(e){b.textContent=e.message}b.disabled=false};
+  c.append(t,b);v.append(c);
 }
 
 async function loadStatus(){

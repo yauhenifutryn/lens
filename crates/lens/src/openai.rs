@@ -67,12 +67,15 @@ pub fn context(s: &FillSettings) -> Value {
         t["already_sent"] = json!(sent);
         t
     }).collect();
+    let voice = voice(&base["in_front"]);
     json!({
         "now": base["now"],
         "in_front": base["in_front"],
         "typing": typing,
         "you_already_sent": already_sent(&base["in_front"]),
         "related_work": related_work(&base["in_front"], s.user_name.as_deref()),
+        "voice_samples": voice.0,
+        "voice_note": voice.1,
         "background_other_windows": pages,
         "recent_surfaces": base["recent_surfaces"],
         "events": events,
@@ -118,6 +121,21 @@ fn already_sent(front: &Value) -> Vec<Value> {
     let rows = store.sent_messages(now - 3.0 * 86400.0, 300).unwrap_or_default();
     let terms = lens_core::fill::related_terms(&lens_core::digest::clean_title(app, title), front["text"].as_str().unwrap_or(""), 8);
     lens_core::fill::pick_sent(&rows, app, title, front["url"].as_str(), &terms, now)
+}
+
+/// For a message to people (not an AI assistant): a few of the user's real sent messages from
+/// similar places, and their voice note (see summaries::voice_note). Nothing for AI chats.
+fn voice(front: &Value) -> (Vec<String>, Option<String>) {
+    let (Some(app), Some(title)) = (front["app"].as_str(), front["title"].as_str()) else { return (vec![], None) };
+    let url = front["url"].as_str();
+    if lens_core::fill::audience(app, url) != "people" {
+        return (vec![], None);
+    }
+    let Ok(store) = lens_core::store::Store::open_read_only(&lens_core::config::Paths::database()) else { return (vec![], None) };
+    let rows = store.sent_messages(lens_core::now() - 30.0 * 86400.0, 400).unwrap_or_default();
+    let terms = lens_core::fill::related_terms(&lens_core::digest::clean_title(app, title), front["text"].as_str().unwrap_or(""), 8);
+    let note = store.status().ok().and_then(|st| st.meta.get("voice_note").cloned()).filter(|n| !n.trim().is_empty());
+    (lens_core::fill::voice_samples(&rows, app, title, url, &terms, 4), note)
 }
 
 /// The user's recent work (3 days) that shares names, organisations or topics with the window in

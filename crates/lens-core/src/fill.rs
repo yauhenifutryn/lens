@@ -161,7 +161,9 @@ background: use them for facts and names, but do not make them the topic unless 
 field's text points to them. related_work is the user's recent work that shares people, organisations or topics with \
 the thread in front (yours: true means they wrote or worked on it): when replying to a person, mention that shared work \
 briefly where it fits naturally (material they prepared for them, an upcoming call; items with schedule: true hold a \
-date or time you may use). Leave unrelated work out. Otherwise use what is pending in this thread or document: open questions, to-dos, plans. Then write \
+date or time you may use). Leave unrelated work out. voice_samples are real messages the user sent to people in \
+similar places, and voice_note is how they like to write: match their tone, length, greeting and sign-off habits, \
+never their typos, and take no facts from the samples. Otherwise use what is pending in this thread or document: open questions, to-dos, plans. Then write \
 your best guess as a complete, specific draft in their voice, even when they have typed nothing yet.\n\
 Rules:\n\
 - Use only facts present in the context; never invent names, numbers, dates, prices or facts.\n\
@@ -539,7 +541,7 @@ pub fn is_repeat(draft: &str, sent: &[String]) -> bool {
 /// others. Keys not listed are kept whole (they are small: the time, ids).
 const SECTION_WEIGHTS: &[(&str, f64)] = &[
     ("in_front", 0.40), ("related_work", 0.18), ("background_other_windows", 0.14), ("typing", 0.10),
-    ("events", 0.08), ("recent_surfaces", 0.05), ("related_memory", 0.05),
+    ("events", 0.08), ("recent_surfaces", 0.05), ("related_memory", 0.05), ("voice_samples", 0.06),
 ];
 
 /// The context as JSON in about `max` characters, each section within its share (see
@@ -703,4 +705,68 @@ pub fn without_user_name(terms: Vec<String>, user_name: Option<&str>) -> Vec<Str
     let parts: Vec<String> = user_name.unwrap_or("").split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 3).map(crate::visits::fold).collect();
     terms.into_iter().filter(|t| !parts.contains(&crate::visits::fold(t))).collect()
+}
+
+/// Who a message goes to: "assistant" for AI chats (fast prompts, typos and all: not the user's
+/// voice for people), else "people".
+pub fn audience(app: &str, url: Option<&str>) -> &'static str {
+    const AI: &[&str] = &["claude", "chatgpt", "gemini", "perplexity", "copilot", "codex", "cursor", "grok", "mistral", "goldfish"];
+    let host = url.and_then(crate::visits::domain).unwrap_or_default().to_lowercase();
+    let app = app.to_lowercase();
+    if AI.iter().any(|a| app.contains(a) || host.contains(a)) || host.starts_with("chat.") { "assistant" } else { "people" }
+}
+
+/// Up to `n` messages the user sent to people (never to AI assistants) that show how they write in a
+/// place like this one: the same conversation first, then the same app, then shared names and
+/// topics; four words at least, each once.
+pub fn voice_samples(rows: &[SentMessage], app: &str, title: &str, url: Option<&str>, terms: &[String], n: usize) -> Vec<String> {
+    let stems = crate::visits::query_stems(&terms.join(" "));
+    let mut scored: Vec<(i32, f64, String)> = rows.iter()
+        .filter(|r| audience(&r.app, r.url.as_deref()) == "people" && r.text.split_whitespace().count() >= 4)
+        .map(|r| {
+            let words: Vec<String> = crate::visits::fold(&format!("{} {}", r.title, r.text)).split(|c: char| !c.is_alphanumeric()).map(str::to_string).collect();
+            let shared = stems.iter().filter(|(st, p)| words.iter().any(|w| if *p { w.starts_with(st.as_str()) } else { w == st })).count().min(3) as i32;
+            let score = i32::from(same_conversation(&r.app, &r.title, r.url.as_deref(), app, title, url)) * 6 + i32::from(r.app == app) * 2 + shared;
+            (score, r.at, clip(r.text.trim(), 400))
+        }).collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+    let mut seen = std::collections::HashSet::new();
+    scored.into_iter().filter(|(_, _, t)| seen.insert(plain(t))).take(n).map(|(_, _, t)| t).collect()
+}
+
+/// Share of words changed from `draft` to `fin` (word-level edit distance over the longer).
+pub fn edit_ratio(draft: &str, fin: &str) -> f64 {
+    let a: Vec<&str> = draft.split_whitespace().collect();
+    let b: Vec<&str> = fin.split_whitespace().collect();
+    let n = a.len().max(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, y) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(x != y)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()] as f64 / n as f64
+}
+
+const VOICE_SYSTEM: &str = "You learn how a person writes to other people from drafts a tool wrote for them and what \
+they actually sent instead. Write 3 to 6 short rules about their voice that the edits show: tone, length, greetings and \
+sign-offs, structure, words they add or remove. Only what the pairs show; never rules about typos or spelling; no facts \
+or names from the messages. One rule per line starting with '- '. No preamble.";
+
+/// The prompt body for the voice note: each draft and what was sent instead.
+pub fn voice_input(pairs: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (i, (d, f)) in pairs.iter().enumerate() {
+        out.push_str(&format!("\n#{}\nDRAFT: {}\nSENT: {}\n", i + 1, clip(d.trim(), 700), clip(f.trim(), 700)));
+    }
+    out
+}
+
+pub fn voice_messages(input: &str) -> Vec<Value> {
+    vec![json!({ "role": "system", "content": VOICE_SYSTEM }), json!({ "role": "user", "content": input })]
 }

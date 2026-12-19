@@ -344,3 +344,44 @@ fn the_users_own_name_is_not_a_shared_topic() {
     let terms: Vec<String> = ["yauheni", "ryan", "futryn", "viktor"].iter().map(|t| t.to_string()).collect();
     assert_eq!(without_user_name(terms, Some("Yauheni Futryn (Jenya)")), vec!["ryan".to_string(), "viktor".to_string()]);
 }
+
+#[test]
+fn ai_assistants_are_a_different_audience_from_people() {
+    use lens_core::fill::audience;
+    assert_eq!(audience("Claude", None), "assistant");
+    assert_eq!(audience("Safari", Some("https://chatgpt.com/c/1")), "assistant");
+    assert_eq!(audience("Safari", Some("https://mail.google.com/mail/u/0")), "people");
+    assert_eq!(audience("Slack", None), "people");
+}
+
+#[test]
+fn voice_samples_are_real_messages_to_people_in_similar_places() {
+    use lens_core::fill::voice_samples;
+    let rows = vec![
+        sent("Claude", "Lens", 5.0, "pls fix teh tests and run evrything again"),
+        sent("Slack", "Anna Nowak (DM)", 30.0, "Sure, I'll send the venue list by Friday."),
+        sent("Slack", "Tomasz (DM)", 60.0, "Works for me, see you at 10."),
+        sent("Slack", "Tomasz (DM)", 61.0, "ok"),
+        sent("Safari", "Re: pricing - Gmail", 90.0, "Hi Ola, thanks for the quick reply. The Team plan works for us. Best, Jenya"),
+    ];
+    let terms: Vec<String> = vec!["anna".into(), "venue".into()];
+    let got = voice_samples(&rows, "Slack", "Anna Nowak (DM)", None, &terms, 3);
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0], "Sure, I'll send the venue list by Friday.", "same conversation first");
+    assert!(got.iter().all(|t| !t.contains("teh")), "messages to AI assistants are not samples for people");
+    assert!(!got.contains(&"ok".to_string()), "too short to show a voice");
+}
+
+#[test]
+fn edit_ratio_counts_changed_words() {
+    use lens_core::fill::edit_ratio;
+    assert_eq!(edit_ratio("Thanks, see you at 5", "Thanks, see you at 5"), 0.0);
+    assert!((edit_ratio("Thanks, see you at 5", "Thanks, see you at 6") - 0.2).abs() < 1e-9);
+    assert_eq!(edit_ratio("Thanks", ""), 1.0);
+}
+
+#[test]
+fn the_prompt_uses_voice_samples_for_tone_never_typos() {
+    let system = build_messages(&field(""), &json!({}), &FillSettings::default())[0]["content"].as_str().unwrap().to_string();
+    assert!(system.contains("voice_samples") && system.contains("voice_note") && system.contains("typos"));
+}

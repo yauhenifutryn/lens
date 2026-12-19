@@ -109,6 +109,17 @@ pub struct EditRow {
     pub updated_at: f64,
 }
 
+/// What became of Lens's own drafts over a period.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct DraftStats {
+    pub lens_drafts: i64,
+    pub sent_as_is: i64,
+    pub edited_sent: i64,
+    pub not_sent: i64,
+    /// Mean share of words changed in drafts that were sent (0 when none).
+    pub mean_edit_ratio: f64,
+}
+
 /// A draft the user did not type (Lens's own fill, or a block pasted from elsewhere) paired with
 /// what they finally left in the field: the raw material for learning their voice.
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +127,7 @@ pub struct DraftPair {
     pub edit_id: i64,
     pub app_name: String,
     pub window_title: String,
+    pub url: Option<String>,
     pub field_key: String,
     pub at: f64,
     /// "lens" (Lens's own fill) or "pasted".
@@ -1052,7 +1064,7 @@ impl Store {
                 .map(|(h, _)| h);
             let final_text = e.after.clone();
             out.push(DraftPair {
-                edit_id: id, app_name: e.app_name.clone(), window_title: e.window_title.clone(), field_key: e.field_key.clone(), at: updated,
+                edit_id: id, app_name: e.app_name.clone(), window_title: e.window_title.clone(), url: e.url.clone(), field_key: e.field_key.clone(), at: updated,
                 source: if hint.is_some() { "lens".into() } else { "pasted".into() },
                 hint: hint.map(|h| h.trim().to_string()).unwrap_or_default(),
                 edited: w(&final_text) != p,
@@ -1061,6 +1073,23 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// What became of Lens's own drafts finished since `since`.
+    pub fn draft_stats(&self, since: f64) -> Result<DraftStats> {
+        let pairs: Vec<DraftPair> = self.draft_pairs(since, f64::MAX, 100_000)?.into_iter().filter(|p| p.source == "lens").collect();
+        let mut st = DraftStats { lens_drafts: pairs.len() as i64, ..Default::default() };
+        let mut ratios = Vec::new();
+        for p in &pairs {
+            if p.status == "sent" {
+                if p.edited { st.edited_sent += 1 } else { st.sent_as_is += 1 }
+                ratios.push(crate::fill::edit_ratio(&p.draft, &p.final_text));
+            } else {
+                st.not_sent += 1;
+            }
+        }
+        st.mean_edit_ratio = if ratios.is_empty() { 0.0 } else { ratios.iter().sum::<f64>() / ratios.len() as f64 };
+        Ok(st)
     }
 
     fn edits_where(&self, cond: &str, args: &[&dyn rusqlite::ToSql], limit: i64) -> Result<Vec<EditRow>> {

@@ -4,7 +4,8 @@
 //!
 //! It listens on 127.0.0.1 on its own port, never the MCP port, so the tunnel does not expose
 //! it. Requests must name 127.0.0.1 or localhost as their Host, which stops web pages from
-//! reaching it through DNS rebinding. It only reads.
+//! reaching it through DNS rebinding. It only reads, except summaries and the voice note, which
+//! need a POST with a custom header.
 
 use crate::mcp::{clip, snapshot_json, store, when};
 use crate::summaries::{self, hour_bounds, local_midnight, parse_date, period};
@@ -204,6 +205,30 @@ fn status() -> Result<Value, String> {
     }))
 }
 
+#[derive(Deserialize)]
+struct VoiceBody {
+    note: String,
+}
+
+/// The voice note and what became of Lens's drafts over 30 days.
+fn voice() -> Result<Value, String> {
+    let s = store()?;
+    let meta = s.status().map_err(|e| e.to_string())?.meta;
+    let since = lens_core::now() - 30.0 * 86400.0;
+    let stats = s.draft_stats(since).map_err(|e| e.to_string())?;
+    let recent: Vec<Value> = s.draft_pairs(since, f64::MAX, 50).map_err(|e| e.to_string())?.into_iter()
+        .filter(|p| p.source == "lens").take(6)
+        .map(|p| json!({ "at": when(p.at), "app": p.app_name, "status": p.status, "edited": p.edited,
+            "draft": clip(&p.draft, 240), "final": clip(&p.final_text, 240) })).collect();
+    Ok(json!({
+        "note": meta.get("voice_note").cloned().unwrap_or_default(),
+        "by_user": meta.get("voice_note_by_user").is_some_and(|v| v == "true"),
+        "at": meta.get("voice_note_at").and_then(|t| t.parse::<f64>().ok()).map(when),
+        "stats": stats,
+        "recent": recent,
+    }))
+}
+
 async fn guard(req: Request, next: Next) -> Result<Response, StatusCode> {
     let port = req.uri().port_u16().unwrap_or(0);
     let host = req.headers().get("host").and_then(|v| v.to_str().ok());
@@ -249,6 +274,23 @@ pub fn run(port: u16) -> Result<(), String> {
                         Some(h) => summaries::hour(d, h),
                         None => summaries::day(d, true).map(|v| v.unwrap_or(Value::Null)),
                     }
+                }).await.unwrap_or_else(|e| Err(e.to_string())))
+            }))
+            .route("/api/voice", get(|| async { reply(tokio::task::spawn_blocking(voice).await.unwrap_or_else(|e| Err(e.to_string()))) }))
+            // Same rule as /api/digest: the custom header keeps other web pages out.
+            .route("/api/voice", post(|headers: HeaderMap, Json(b): Json<VoiceBody>| async move {
+                if headers.get("x-lens").is_none() {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                reply(tokio::task::spawn_blocking(move || {
+                    let w = lens_core::store::Store::open(&Paths::database()).map_err(|e| e.to_string())?;
+                    let note = b.note.trim().replace('\u{2014}', ",");
+                    w.set_meta("voice_note", &note).map_err(|e| e.to_string())?;
+                    w.set_meta("voice_note_by_user", if note.is_empty() { "" } else { "true" }).map_err(|e| e.to_string())?;
+                    if note.is_empty() {
+                        w.set_meta("voice_note_pairs", "").map_err(|e| e.to_string())?;
+                    }
+                    voice()
                 }).await.unwrap_or_else(|e| Err(e.to_string())))
             }))
             .route("/logo.png", get(|| async {

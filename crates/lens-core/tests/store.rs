@@ -560,3 +560,24 @@ fn page_versions_lists_every_snapshot_of_the_page_in_time_order() {
     let v = s.page_versions(ids[1], 50).unwrap();
     assert_eq!(v.iter().map(|x| x.id).collect::<Vec<_>>(), ids);
 }
+
+#[test]
+fn draft_stats_count_what_became_of_lens_drafts() {
+    let (_d, mut s) = temp_store();
+    let key = "com.tinyspeck.slackmacgap|Slack|AXWindow > AXTextArea|Message";
+    let slack = SurfaceInfo { bundle_id: "com.tinyspeck.slackmacgap".into(), app_name: "Slack".into(), window_title: "Anna (DM)".into(), url: None, is_browser: false, is_private_window: false };
+    let mut put = |at: f64, draft: &str, fin: &str, out: Outcome, id: &str| {
+        s.log_event(&NewEvent { at, kind: "fill".into(), bundle_id: Some("com.tinyspeck.slackmacgap".into()), app_name: Some("Slack".into()),
+            surface_id: None, snapshot_id: None, edit_id: None, detail: serde_json::json!({ "ok": true, "draft": draft }) }).unwrap();
+        let mut e = session(id, key, fin, &[], out, at + 10.0);
+        e.started_at = at + 1.0;
+        e.pasted = draft.into();
+        s.record_edit(&e, &slack, Some("AXTextArea")).unwrap();
+    };
+    put(100.0, "Sure, Friday works for the venue list.", "Sure, Friday works for the venue list.", Outcome::Cleared, "a");
+    put(200.0, "Thanks, see you at 5 today", "Thanks, see you at 6 today", Outcome::Cleared, "b");
+    put(300.0, "Long draft nobody wanted to send today", "Long draft nobody wanted to send today", Outcome::Blurred, "c");
+    let st = s.draft_stats(0.0).unwrap();
+    assert_eq!((st.lens_drafts, st.sent_as_is, st.edited_sent, st.not_sent), (3, 1, 1, 1));
+    assert!((st.mean_edit_ratio - (1.0 / 6.0) / 2.0).abs() < 1e-6, "{}", st.mean_edit_ratio);
+}
