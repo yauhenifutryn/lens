@@ -111,6 +111,8 @@ mark{background:var(--accent-soft);color:inherit;border-radius:3px;padding:0 2px
 .panel h2{font-size:18px;margin:4px 0 12px;line-height:1.35}
 .panel pre{white-space:pre-wrap;word-break:break-word;font:12.5px/1.55 var(--mono);background:var(--bg);border-radius:10px;padding:14px;margin-top:14px}
 .close{float:right;color:var(--muted);font-size:13px;padding:4px 8px;border-radius:8px;border:1px solid var(--line)}
+textarea.note{box-sizing:border-box;width:100%;margin:10px 0 6px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);font:13px/1.5 var(--font);resize:vertical}
+textarea.note:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)}
 </style>
 </head>
 <body>
@@ -336,7 +338,7 @@ async function voiceCard(v){
   c.append(kv);
   c.append(el('div','sub',r.by_user?'Your own note: Lens will not rewrite it. Clear it to let Lens learn again.':
     r.note?'Learned from drafts you edited'+(r.at?' ('+r.at.slice(0,16)+')':'')+'. Edit it to make it yours.':'Lens writes this once you have edited and sent 3 of its drafts to people.'));
-  const t=el('textarea');t.value=r.note||'';t.rows=6;t.style.width='100%';t.setAttribute('aria-label','Voice note');
+  const t=el('textarea','note');t.value=r.note||'';t.rows=6;t.setAttribute('aria-label','Voice note');
   const b=el('button','nav','Save');b.onclick=async()=>{b.disabled=true;try{await api('/api/voice',{method:'POST',headers:{'X-Lens':'1','Content-Type':'application/json'},body:JSON.stringify({note:t.value})});render()}catch(e){b.textContent=e.message}b.disabled=false};
   c.append(t,b);v.append(c);
 }
