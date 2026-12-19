@@ -3,7 +3,7 @@
 use crate::ax::{self, cfstr};
 use lens_core::platform::{AppInfo, FieldRead, FocusInfo, Limits, Reader, WindowRead};
 use lens_core::privacy::{is_browser, EDITABLE_ROLES};
-use objc2_app_kit::NSRunningApplication;
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
 use std::cell::RefCell;
@@ -379,8 +379,14 @@ impl Reader for MacReader {
     fn frontmost(&self) -> Option<AppInfo> {
         let sys = unsafe { AXUIElement::new_system_wide() };
         unsafe { sys.set_messaging_timeout(0.5) };
-        let app_el = ax::element_attr(&sys, &self.names.focused_application)?;
-        let pid = ax::pid(&app_el)?;
+        let ax_pid = ax::element_attr(&sys, &self.names.focused_application).and_then(|el| ax::pid(&el));
+        // A background-only helper (an updater, a daemon) can hold accessibility focus with no
+        // window while the user works in another app; capture the app macOS has active instead.
+        let background_only = ax_pid
+            .and_then(NSRunningApplication::runningApplicationWithProcessIdentifier)
+            .is_some_and(|a| a.activationPolicy() == NSApplicationActivationPolicy::Prohibited);
+        let active = NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| a.processIdentifier());
+        let pid = choose_front(ax_pid, background_only, active)?;
         let (bundle_id, name) = self.app_names(pid)?;
         Some(AppInfo { pid, bundle_id, name })
     }
@@ -420,5 +426,27 @@ impl Reader for MacReader {
 
     fn in_call(&self) -> bool {
         microphone_in_use()
+    }
+}
+
+/// Which app to capture: the one with accessibility focus, unless that is a background-only
+/// process (no windows, never what the user is looking at); then the app macOS has active.
+pub(crate) fn choose_front(ax_pid: Option<i32>, ax_background_only: bool, active_pid: Option<i32>) -> Option<i32> {
+    match ax_pid {
+        Some(p) if !ax_background_only => Some(p),
+        _ => active_pid,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_front;
+
+    #[test]
+    fn a_background_helper_holding_focus_does_not_hide_the_app_in_front() {
+        assert_eq!(choose_front(Some(63570), true, Some(4242)), Some(4242));
+        assert_eq!(choose_front(Some(100), false, Some(4242)), Some(100), "a normal focused app wins (panels, overlays)");
+        assert_eq!(choose_front(None, false, Some(4242)), Some(4242));
+        assert_eq!(choose_front(Some(63570), true, None), None);
     }
 }
