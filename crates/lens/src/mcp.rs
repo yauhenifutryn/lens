@@ -566,6 +566,10 @@ does not hold the answer, e.g. a long document or the rest of a conversation.")]
                     v["edit_id"] = json!(h.id);
                     v["status"] = json!(status(o));
                     v["typed"] = json!(h.text);
+                    if let Ok(Some(full)) = s.edit(h.id) && full.after.chars().count() > 600 {
+                        v["chars"] = json!(full.after.chars().count());
+                        v["clipped"] = json!("open get_snapshot edit_ids for the full text");
+                    }
                 } else if let Ok(Some(x)) = s.snapshot(h.id)
                     && let Some(p) = lens_core::visits::passage(&clean_text(&s, &mut chrome, &x.app_name, &x.text), &a.query, if rank < 3 { 1200 } else { 450 })
                 {
