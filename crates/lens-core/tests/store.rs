@@ -261,7 +261,7 @@ fn search_any_matches_any_term_within_the_window() {
 }
 
 fn session(id: &str, key: &str, after: &str, frags: &[&str], outcome: Outcome, at: f64) -> EditSession {
-    EditSession { id: id.into(), field_key: key.into(), before: String::new(), after: after.into(),
+    EditSession { id: id.into(), field_key: key.into(), before: String::new(), after: after.into(), pasted: String::new(),
         deleted_fragments: frags.iter().map(|f| f.to_string()).collect(), edit_count: 3, started_at: at - 5.0, updated_at: at, outcome }
 }
 fn claude() -> SurfaceInfo {
@@ -476,4 +476,30 @@ fn typing_in_secret_fields_recorded_before_the_rule_is_never_returned() {
     assert_eq!(rows.iter().map(|e| e.after.as_str()).collect::<Vec<_>>(), vec!["hello there friend"]);
     assert!(s.search("81026622", 10).unwrap().is_empty());
     assert_eq!(rows[0].field_key, "com.apple.Safari|Login|AXWebArea > AXTextArea|Message");
+}
+
+#[test]
+fn drafts_are_paired_with_what_was_finally_sent() {
+    let (_d, mut s) = temp_store();
+    let key = "com.anthropic.claudefordesktop|Claude|AXWindow > AXTextArea|Prompt";
+    // Lens's own fill wrote a draft at 100; the user cut it down and sent it.
+    s.log_event(&NewEvent { at: 100.0, kind: "fill".into(), bundle_id: Some("com.anthropic.claudefordesktop".into()), app_name: Some("Claude".into()),
+        surface_id: None, snapshot_id: None, edit_id: None,
+        detail: serde_json::json!({ "ok": true, "field_before": "tell him slides", "draft": "Hi Ryan, I prepared the slides for our call later today." }) }).unwrap();
+    let mut a = session("a", key, "Hi Ryan, slides are ready for later", &[], Outcome::Cleared, 110.0);
+    a.started_at = 100.5;
+    a.pasted = "Hi Ryan, I prepared the slides for our call later today.".into();
+    s.record_edit(&a, &claude(), Some("AXTextArea")).unwrap();
+    // Text pasted from elsewhere (another assistant), sent unchanged.
+    let mut b = session("b", key, "Here is the summary you asked for, with the three points.", &[], Outcome::Cleared, 300.0);
+    b.pasted = b.after.clone();
+    s.record_edit(&b, &claude(), Some("AXTextArea")).unwrap();
+    // Plain typing is not a draft.
+    s.record_edit(&session("c", key, "typed by hand", &[], Outcome::Cleared, 400.0), &claude(), Some("AXTextArea")).unwrap();
+    let pairs = s.draft_pairs(0.0, 1000.0, 10).unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!((pairs[0].source.as_str(), pairs[0].edited, pairs[0].status.as_str()), ("pasted", false, "sent"));
+    assert_eq!((pairs[1].source.as_str(), pairs[1].edited, pairs[1].status.as_str()), ("lens", true, "sent"));
+    assert_eq!(pairs[1].hint, "tell him slides");
+    assert_eq!(pairs[1].final_text, "Hi Ryan, slides are ready for later");
 }

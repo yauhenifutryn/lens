@@ -212,3 +212,17 @@ fn message_boxes_are_told_from_form_fields() {
     assert!(!is_message_field(Some("AXTextField"), Some("Email or phone")));
     assert!(!is_message_field(Some("AXTextField"), Some("saveAsNameTextField")));
 }
+
+#[test]
+fn a_pasted_block_is_kept_apart_from_typing() {
+    let mut t = EditTracker::new(30.0);
+    t.focus("f", "", 0.0);
+    t.change("f", "H", 1.0);
+    t.change("f", "Hi Ryan, I prepared the slides for our call later today.", 2.0);
+    let s = t.change("f", "Hi Ryan, I prepared the slides for our call at 5.", 3.0).unwrap();
+    assert_eq!(s.pasted, "i Ryan, I prepared the slides for our call later today.");
+    let mut t = EditTracker::new(30.0);
+    t.focus("g", "", 0.0);
+    let s = t.change("g", "ok", 1.0).unwrap();
+    assert_eq!(s.pasted, "", "short typing is not a paste");
+}

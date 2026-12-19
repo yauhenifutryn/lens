@@ -523,6 +523,7 @@ impl<R: Reader> Engine<R> {
         safe.before = self.redact(&s.before).0;
         safe.after = self.redact(&s.after).0;
         safe.deleted_fragments = s.deleted_fragments.iter().map(|f| self.redact(f).0).collect();
+        safe.pasted = self.redact(&s.pasted).0;
         match self.store.record_edit(&safe, &surface, Some(&role)) {
             Ok(id) => Some(id),
             Err(e) => {

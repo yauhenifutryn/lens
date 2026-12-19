@@ -109,6 +109,27 @@ pub struct EditRow {
     pub updated_at: f64,
 }
 
+/// A draft the user did not type (Lens's own fill, or a block pasted from elsewhere) paired with
+/// what they finally left in the field: the raw material for learning their voice.
+#[derive(Debug, Clone, Serialize)]
+pub struct DraftPair {
+    pub edit_id: i64,
+    pub app_name: String,
+    pub window_title: String,
+    pub field_key: String,
+    pub at: f64,
+    /// "lens" (Lens's own fill) or "pasted".
+    pub source: String,
+    /// The hint the user typed before asking Lens (empty when none, or for pastes).
+    pub hint: String,
+    pub draft: String,
+    pub final_text: String,
+    /// sent, not sent, search or form, as for typing.
+    pub status: String,
+    /// The user changed the draft before leaving or sending it.
+    pub edited: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EventRow {
     pub id: i64,
@@ -342,6 +363,11 @@ impl Store {
             "INSERT INTO meta(key, value) VALUES('schema_version', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [SCHEMA_VERSION.to_string()],
         )?;
+        // Columns added after the first release (additive; older databases get them here).
+        let has_pasted: i64 = conn.query_row("SELECT count(*) FROM pragma_table_info('edits') WHERE name='pasted'", [], |r| r.get(0))?;
+        if has_pasted == 0 {
+            conn.execute_batch("ALTER TABLE edits ADD COLUMN pasted TEXT NOT NULL DEFAULT ''")?;
+        }
         let store = Store { conn, tracker: SightingTracker::new(10.0), last_surface: None };
         store.repair_newline_sends()?;
         Ok(store)
@@ -363,6 +389,7 @@ impl Store {
         self.repair_duplicate_sends()?;
         self.repair_superseded_seen()?;
         self.repair_fill_clears()?;
+        self.repair_fill_pasted()?;
         const KEY: &str = "repair_newline_sends_v1";
         let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
         if done.is_some() {
@@ -575,6 +602,43 @@ impl Store {
         Ok(())
     }
 
+    /// One-time backfill (2026-12-19): typing sessions that received a Lens fill before pastes were
+    /// recorded get the fill's draft as their pasted block, so earlier drafts count for the voice.
+    fn repair_fill_pasted(&self) -> Result<()> {
+        const KEY: &str = "repair_fill_pasted_v1";
+        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT f.at, f.bundle_id, json_extract(f.detail, '$.draft') FROM events f
+             WHERE f.kind='fill' AND json_extract(f.detail, '$.ok')=1 AND length(coalesce(json_extract(f.detail, '$.draft'), '')) > 0",
+        )?;
+        let fills: Vec<(f64, String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_>>()?;
+        drop(st);
+        let w = crate::edits::words;
+        let mut n = 0;
+        let tx = self.conn.unchecked_transaction()?;
+        for (at, bundle, draft) in fills {
+            let d = w(&draft);
+            let head: String = d.split(' ').take(6).collect::<Vec<_>>().join(" ");
+            let mut st = tx.prepare(
+                "SELECT e.id, e.before_text, e.after_text, e.deleted_fragments FROM edits e JOIN surfaces s ON s.id=e.surface_id
+                 WHERE s.bundle_id=?1 AND e.pasted='' AND e.updated_at >= ?2 - 5 AND e.started_at <= ?2 + 600 ORDER BY e.started_at",
+            )?;
+            let cands: Vec<(i64, String, String, String)> = st.query_map(params![bundle, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_>>()?;
+            drop(st);
+            if let Some((id, ..)) = cands.into_iter().find(|(_, b, a, f)| w(&format!("{b}\n{a}\n{f}")).contains(&head)) {
+                tx.execute("UPDATE edits SET pasted=?1 WHERE id=?2", params![draft, id])?;
+                n += 1;
+            }
+        }
+        tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   params![KEY, n.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// A typing session found to be sent after its typing_end was logged: the event says so too.
     pub fn mark_sent(&self, edit_id: i64) -> Result<()> {
         self.conn.execute(MARK_SENT, [edit_id])?;
@@ -733,16 +797,16 @@ impl Store {
         let fragments = serde_json::to_string(&e.deleted_fragments).unwrap_or_else(|_| "[]".into());
         let id: i64 = tx.query_row(
             "INSERT INTO edits(session_id, surface_id, field_key, field_role, before_text, after_text, net_deleted,
-               net_inserted, deleted_fragments, edit_count, outcome, started_at, updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+               net_inserted, deleted_fragments, edit_count, outcome, started_at, updated_at, pasted)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(session_id) DO UPDATE SET after_text=excluded.after_text, net_deleted=excluded.net_deleted,
                net_inserted=excluded.net_inserted, deleted_fragments=excluded.deleted_fragments,
-               edit_count=excluded.edit_count, outcome=excluded.outcome, updated_at=excluded.updated_at
+               edit_count=excluded.edit_count, outcome=excluded.outcome, updated_at=excluded.updated_at, pasted=excluded.pasted
              RETURNING id",
             params![e.id, surface_id, e.field_key, field_role, e.before, e.after,
                     net.as_ref().map(|h| h.deleted.clone()).unwrap_or_default(),
                     net.as_ref().map(|h| h.inserted.clone()).unwrap_or_default(),
-                    fragments, e.edit_count, e.outcome.as_str(), e.started_at, e.updated_at],
+                    fragments, e.edit_count, e.outcome.as_str(), e.started_at, e.updated_at, e.pasted],
             |r| r.get(0),
         )?;
         tx.execute("DELETE FROM edits_fts WHERE rowid=?1", [id])?;
@@ -888,6 +952,41 @@ impl Store {
     pub fn edits_between(&self, from: f64, to: f64, app: Option<&str>, limit: i64) -> Result<Vec<EditRow>> {
         self.edits_where("e.updated_at >= ?1 AND e.updated_at <= ?2 AND (?3 IS NULL OR lower(s.app_name)=lower(?3))",
                          params![from, to, app], limit)
+    }
+
+    /// Drafts in `[from, to]` with what became of them, newest first (see DraftPair).
+    pub fn draft_pairs(&self, from: f64, to: f64, limit: i64) -> Result<Vec<DraftPair>> {
+        let mut st = self.conn.prepare(
+            "SELECT e.id, e.pasted, e.updated_at, e.started_at, s.bundle_id FROM edits e JOIN surfaces s ON s.id=e.surface_id
+             WHERE length(e.pasted) > 0 AND e.updated_at BETWEEN ?1 AND ?2 ORDER BY e.updated_at DESC LIMIT ?3",
+        )?;
+        let rows: Vec<(i64, String, f64, f64, String)> = st.query_map(params![from, to, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_>>()?;
+        drop(st);
+        let w = crate::edits::words;
+        let mut fills = self.conn.prepare(
+            "SELECT coalesce(json_extract(detail, '$.field_before'), ''), coalesce(json_extract(detail, '$.draft'), '') FROM events
+             WHERE kind='fill' AND bundle_id=?1 AND at BETWEEN ?2 AND ?3 ORDER BY at DESC",
+        )?;
+        let mut out = Vec::new();
+        for (id, pasted, updated, started, bundle) in rows {
+            let Some(e) = self.edit(id)? else { continue };
+            let p = w(&pasted);
+            // Lens's own fill: a fill in this app shortly before, whose draft is the pasted block.
+            let hint = fills.query_map(params![bundle, started - 30.0, updated + 5.0], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|x| x.ok())
+                .find(|(_, d)| { let d = w(d); !d.is_empty() && (d.contains(&p) || p.contains(&d)) })
+                .map(|(h, _)| h);
+            let final_text = e.after.clone();
+            out.push(DraftPair {
+                edit_id: id, app_name: e.app_name.clone(), window_title: e.window_title.clone(), field_key: e.field_key.clone(), at: updated,
+                source: if hint.is_some() { "lens".into() } else { "pasted".into() },
+                hint: hint.map(|h| h.trim().to_string()).unwrap_or_default(),
+                edited: w(&final_text) != p,
+                status: crate::edits::status(&e.outcome).to_string(),
+                draft: pasted, final_text,
+            });
+        }
+        Ok(out)
     }
 
     fn edits_where(&self, cond: &str, args: &[&dyn rusqlite::ToSql], limit: i64) -> Result<Vec<EditRow>> {

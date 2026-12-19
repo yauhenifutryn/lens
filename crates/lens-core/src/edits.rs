@@ -142,11 +142,17 @@ pub struct EditSession {
     pub before: String,
     pub after: String,
     pub deleted_fragments: Vec<String>,
+    /// The largest block inserted in one step (a paste, a fill, another assistant's text), when it
+    /// is at least PASTE_MIN_CHARS: what the user then made of it is their voice.
+    pub pasted: String,
     pub edit_count: i64,
     pub started_at: f64,
     pub updated_at: f64,
     pub outcome: Outcome,
 }
+
+/// A block inserted in one step from this length is a paste or a written draft, not typing.
+pub const PASTE_MIN_CHARS: usize = 30;
 
 impl EditSession {
     pub fn net_hunk(&self) -> Option<Hunk> {
@@ -196,6 +202,7 @@ impl EditTracker {
             before: prev.clone(),
             after: prev.clone(),
             deleted_fragments: vec![],
+            pasted: String::new(),
             edit_count: 0,
             started_at: now,
             updated_at: now,
@@ -204,6 +211,10 @@ impl EditTracker {
         self.baselines.insert(field_key.to_string(), value.to_string());
         s.updated_at = now;
         s.edit_count += 1;
+        let n = h.inserted.chars().count();
+        if n >= PASTE_MIN_CHARS && n > s.pasted.chars().count() {
+            s.pasted = h.inserted.clone();
+        }
 
         // Emptied in one step: keep the text that was there and close the session.
         if value.is_empty() && prev.chars().count() >= 2 && !self.ends_deletion_run(field_key, &prev) {
