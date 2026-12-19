@@ -276,19 +276,21 @@ pub fn passage(text: &str, query: &str, max: usize) -> Option<String> {
 /// side; separate windows are joined by "…". None when nothing occurs.
 pub fn around(text: &str, query: &str, context: usize) -> Option<String> {
     let phrase = query.trim().to_lowercase();
-    let words: Vec<String> = if !phrase.is_empty() && text.to_lowercase().contains(&phrase) {
-        vec![phrase]
-    } else {
-        query.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3)
-            .map(str::to_lowercase).filter(|w| !STOPWORDS.contains(&w.as_str())).collect()
-    };
-    if words.is_empty() {
-        return None;
-    }
     let lines: Vec<&str> = text.lines().collect();
-    let hits: Vec<usize> = lines.iter().enumerate()
-        .filter(|(_, l)| { let l = l.to_lowercase(); words.iter().any(|w| l.contains(w.as_str())) })
-        .map(|(i, _)| i).collect();
+    let hits: Vec<usize> = if !phrase.is_empty() && text.to_lowercase().contains(&phrase) {
+        lines.iter().enumerate().filter(|(_, l)| l.to_lowercase().contains(&phrase)).map(|(i, _)| i).collect()
+    } else {
+        // Any of the words, in any form (a line word starting with the word's stem).
+        let stems: Vec<(String, bool)> = query_stems(query).into_iter()
+            .filter(|(w, _)| w.chars().count() >= 3 && !STOPWORDS.contains(&w.as_str())).collect();
+        if stems.is_empty() {
+            return None;
+        }
+        lines.iter().enumerate().filter(|(_, l)| {
+            fold(l).split(|c: char| !c.is_alphanumeric())
+                .any(|w| stems.iter().any(|(s, prefix)| if *prefix { w.starts_with(s.as_str()) } else { w == s }))
+        }).map(|(i, _)| i).collect()
+    };
     if hits.is_empty() {
         return None;
     }
@@ -318,4 +320,48 @@ pub fn around(text: &str, query: &str, context: usize) -> Option<String> {
 pub fn new_lines(prev: &str, next: &str) -> String {
     let seen: std::collections::HashSet<&str> = prev.lines().map(str::trim).collect();
     next.lines().filter(|l| !l.trim().is_empty() && !seen.contains(l.trim())).collect::<Vec<_>>().join("\n")
+}
+
+/// Fits several texts into one budget of characters: short ones stay whole, and the room they leave
+/// goes to the long ones, each cut to its head and newest tail (see `head_tail`). Returns each text
+/// with whether it was cut.
+pub fn fit_texts(texts: &[&str], budget: usize) -> Vec<(String, bool)> {
+    let lens: Vec<usize> = texts.iter().map(|t| t.chars().count()).collect();
+    let mut alloc = vec![0usize; texts.len()];
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by_key(|&i| lens[i]);
+    let mut left = budget;
+    for (k, &i) in order.iter().enumerate() {
+        let share = left / (texts.len() - k);
+        alloc[i] = lens[i].min(share);
+        left -= alloc[i];
+    }
+    texts.iter().enumerate().map(|(i, t)| {
+        if lens[i] <= alloc[i] {
+            (t.to_string(), false)
+        } else {
+            let room = alloc[i].saturating_sub(8);
+            (head_tail(t, room * 3 / 10, room - room * 3 / 10), true)
+        }
+    }).collect()
+}
+
+/// Lines that earlier versions of a page had and `latest` no longer has (scrolled past, edited
+/// away), each with when it was first and last seen, in order of first appearance.
+pub fn earlier_lines(versions: &[(f64, &str)], latest: &str) -> Vec<(f64, f64, String)> {
+    let now: std::collections::HashSet<&str> = latest.lines().map(str::trim).collect();
+    let mut out: Vec<(f64, f64, String)> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (at, text) in versions {
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !now.contains(l)) {
+            match index.get(line) {
+                Some(&k) => out[k].1 = out[k].1.max(*at),
+                None => {
+                    index.insert(line.to_string(), out.len());
+                    out.push((*at, *at, line.to_string()));
+                }
+            }
+        }
+    }
+    out
 }

@@ -131,3 +131,33 @@ fn a_passage_is_centred_on_the_densest_match() {
     assert!(passage(&text, "faktura", 200).is_none());
     assert!(passage("Faktura nr 12", "fakturę", 200).is_some(), "word forms count");
 }
+
+#[test]
+fn a_shared_budget_keeps_short_texts_whole_and_long_ones_head_and_tail() {
+    use lens_core::visits::fit_texts;
+    let short = "title\nshort page".to_string();
+    let long: String = (0..3000).map(|i| format!("line {i} of a long chat\n")).collect();
+    let other: String = (0..2000).map(|i| format!("doc paragraph {i}\n")).collect();
+    let out = fit_texts(&[short.as_str(), long.as_str(), other.as_str()], 36_000);
+    assert_eq!(out[0], (short.clone(), false));
+    assert!(out[1].1 && out[2].1);
+    let total: usize = out.iter().map(|(t, _)| t.chars().count()).sum();
+    assert!(total <= 36_500, "{total}");
+    assert!(out[1].0.starts_with("line 0 ") && out[1].0.trim_end().ends_with("line 2999 of a long chat"), "head and newest tail kept");
+    assert!(out[1].0.contains("[…]"));
+}
+
+#[test]
+fn lines_only_in_earlier_versions_are_listed_with_when_they_were_seen() {
+    use lens_core::visits::earlier_lines;
+    let v = [(100.0, "a\nb\nc"), (200.0, "a\nc\nd"), (300.0, "a\nd\ne")];
+    let got = earlier_lines(&v, "a\nd\ne");
+    assert_eq!(got, vec![(100.0, 100.0, "b".to_string()), (100.0, 200.0, "c".to_string())]);
+}
+
+#[test]
+fn around_finds_other_word_forms() {
+    use lens_core::visits::around;
+    let text = "header\nFaktura nr 12 za listopad\nfooter";
+    assert_eq!(around(text, "fakturę", 0).as_deref(), Some("…\nFaktura nr 12 za listopad\n…"));
+}

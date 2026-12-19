@@ -1000,6 +1000,19 @@ impl Store {
             .optional()
     }
 
+    /// Every snapshot of the page `id` is on (its surface, or the same app, title and address), oldest
+    /// first, at most `limit` (the newest kept).
+    pub fn page_versions(&self, id: i64, limit: i64) -> Result<Vec<SnapshotRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT * FROM (SELECT {SNAPSHOT_COLUMNS} FROM snapshots n JOIN surfaces s ON s.id=n.surface_id
+             JOIN (SELECT n0.surface_id AS sid, s0.app_name AS app, s0.window_title AS title, s0.url AS url
+                   FROM snapshots n0 JOIN surfaces s0 ON s0.id=n0.surface_id WHERE n0.id=?1) p
+               ON n.surface_id=p.sid OR (s.app_name=p.app AND s.window_title=p.title AND s.url IS p.url)
+             ORDER BY n.first_seen_at DESC, n.id DESC LIMIT ?2) ORDER BY 7, 1"))?;
+        let rows = st.query_map(params![id, limit], snapshot_row)?.collect::<Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn recent_edits(&self, since: f64, limit: i64) -> Result<Vec<EditRow>> {
         self.edits_between(since, f64::MAX, None, limit)
     }

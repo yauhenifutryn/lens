@@ -548,3 +548,15 @@ fn search_narrows_to_a_site() {
     let hits = s.search_with("pricing", &f, 10).unwrap();
     assert_eq!(hits.iter().map(|h| h.window_title.as_str()).collect::<Vec<_>>(), vec!["Pricing"]);
 }
+
+#[test]
+fn page_versions_lists_every_snapshot_of_the_page_in_time_order() {
+    let (_d, mut s) = temp_store();
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(s.record_snapshot(&input(&format!("Spec draft {i}"), "Spec", ""), 100.0 + i as f64 * 100.0).unwrap().snapshot_id);
+    }
+    s.record_snapshot(&input("Other page", "Other", ""), 150.0).unwrap();
+    let v = s.page_versions(ids[1], 50).unwrap();
+    assert_eq!(v.iter().map(|x| x.id).collect::<Vec<_>>(), ids);
+}

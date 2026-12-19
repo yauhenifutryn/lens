@@ -249,10 +249,12 @@ pub struct TimelineArgs {
 pub struct SnapshotArgs {
     #[schemars(description = "One snapshot id from another tool's result")]
     pub id: Option<i64>,
-    #[schemars(description = "Several snapshot ids at once (up to 10); batch when several candidates look relevant")]
+    #[schemars(description = "Several snapshot ids at once (up to 20, sharing about 36,000 characters); batch when several candidates look relevant")]
     pub ids: Option<Vec<i64>>,
-    #[schemars(description = "Words to look for: return only the lines around them instead of the whole text (full text when none match)")]
+    #[schemars(description = "Words to look for: return only the lines around them instead of the whole text (full text when none match); any form of the words counts")]
     pub around: Option<String>,
+    #[schemars(description = "true: also return lines that earlier snapshots of the same page had and this one no longer shows (scrolled past, edited away), with when they were seen: the whole document or chat across visits")]
+    pub all_versions: Option<bool>,
     #[schemars(description = "Typing sessions by edit_id (from search hits of kind edit, typing lists or timeline events): full text and status")]
     pub edit_ids: Option<Vec<i64>>,
 }
@@ -596,36 +598,69 @@ spend the morning', or a status update.")]
         })())
     }
 
-    #[tool(description = "Full verbatim text of snapshots by id (one id, or ids for several at once), with the focused \
-field (name, role, path). The only tool that returns untruncated window text: open it before quoting exact wording, \
-numbers, times or message bodies, and before concluding something is not there. around='words' returns just the \
-lines near those words (good for long pages); edit_ids returns typing sessions in full with their status.")]
+    #[tool(description = "Verbatim text of snapshots by id (one id, or up to 20 ids sharing about 36,000 characters), with the focused \
+field (name, role, path). Open it before quoting exact wording, numbers, times or message bodies, and before concluding \
+something is not there. A long text keeps its start and its newest end (truncated, content_chars, kept_chars say so); \
+around='words' returns just the lines near those words (any form), the way to read the middle of a long page. \
+all_versions=true adds the lines earlier snapshots of the same page showed and this one no longer does (scrolled past, \
+edited away), with times: the whole document or chat, and how it changed. edit_ids returns typing sessions in full with their status.")]
     fn get_snapshot(&self, Parameters(a): Parameters<SnapshotArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("get_snapshot", t0, (|| {
             let s = store()?;
             let mut ids: Vec<i64> = a.ids.unwrap_or_default();
             ids.extend(a.id);
-            ids.truncate(10);
+            ids.dedup();
+            let skipped = ids.len().saturating_sub(20);
+            ids.truncate(20);
             let mut edit_ids = a.edit_ids.unwrap_or_default();
             let dropped = edit_ids.len().saturating_sub(20);
             edit_ids.truncate(20);
             if ids.is_empty() && edit_ids.is_empty() {
                 return Err("give id, ids or edit_ids".into());
             }
+            // The texts share one budget: short ones whole, long ones cut to head and newest tail.
+            let rows: Vec<(i64, Option<lens_core::store::SnapshotRow>)> =
+                ids.iter().map(|&id| Ok((id, s.snapshot(id).map_err(|e| e.to_string())?))).collect::<Result<_, String>>()?;
+            let all_versions = a.all_versions.unwrap_or(false);
+            let budget = if all_versions { 26_000 } else { 36_000 };
+            let texts: Vec<(String, bool)> = rows.iter().map(|(_, x)| match (x, a.around.as_deref()) {
+                (Some(x), Some(q)) => lens_core::visits::around(&x.text, q, 8).map(|ex| (ex, true)).unwrap_or((x.text.clone(), false)),
+                (Some(x), None) => (x.text.clone(), false),
+                (None, _) => (String::new(), false),
+            }).collect();
+            let fitted = lens_core::visits::fit_texts(&texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), budget);
             let mut found = Vec::new();
-            for id in ids {
-                match s.snapshot(id).map_err(|e| e.to_string())? {
-                    Some(x) => {
-                        let mut v = snapshot_json(&x, 20000);
-                        if let Some(ex) = a.around.as_deref().and_then(|q| lens_core::visits::around(&x.text, q, 8)) {
-                            v["text"] = json!(clip(&ex, 20000));
-                            v["excerpt_around"] = json!(a.around);
-                        }
-                        found.push(v)
-                    }
-                    None => found.push(json!({ "id": id, "error": "no such snapshot" })),
+            for (((id, x), (_, excerpt)), (text, cut)) in rows.iter().zip(&texts).zip(fitted) {
+                let Some(x) = x else {
+                    found.push(json!({ "id": id, "error": "no such snapshot" }));
+                    continue;
+                };
+                let mut v = snapshot_json(x, usize::MAX);
+                v["content_chars"] = json!(x.text.chars().count());
+                v["kept_chars"] = json!(text.chars().count());
+                v["truncated"] = json!(cut);
+                if cut {
+                    v["note"] = json!("long text: the start and the newest end are kept; ask with around='words' for the middle");
                 }
+                v["text"] = json!(text);
+                if *excerpt {
+                    v["excerpt_around"] = json!(a.around);
+                }
+                if all_versions {
+                    let versions = s.page_versions(*id, 200).map_err(|e| e.to_string())?;
+                    let pairs: Vec<(f64, &str)> = versions.iter().filter(|r| r.id != *id).map(|r| (r.first_seen, r.text.as_str())).collect();
+                    let earlier = lens_core::visits::earlier_lines(&pairs, &x.text);
+                    let mut used = 0;
+                    let budget = 10_000 / rows.len().max(1);
+                    let lines: Vec<Value> = earlier.iter().rev().take_while(|(_, _, l)| { used += l.chars().count() + 40; used <= budget })
+                        .collect::<Vec<_>>().into_iter().rev()
+                        .map(|(a, b, l)| json!({ "first_seen": when(*a), "last_seen": when(*b), "line": l })).collect();
+                    v["versions"] = json!(versions.len());
+                    v["earlier_lines_total"] = json!(earlier.len());
+                    v["earlier_lines"] = json!(lines);
+                }
+                found.push(v)
             }
             let mut typed = Vec::new();
             for id in edit_ids {
@@ -640,6 +675,9 @@ lines near those words (good for long pages); edit_ids returns typing sessions i
                 }
             }
             let mut v = json!({ "snapshots": found, "typing": typed });
+            if skipped > 0 {
+                v["note_ids"] = json!(format!("only the first 20 ids are returned; {skipped} left out, ask again for them"));
+            }
             if dropped > 0 {
                 v["note"] = json!(format!("only the first 20 edit_ids are returned; {dropped} left out, ask again for them"));
             }
