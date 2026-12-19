@@ -438,6 +438,35 @@ fn an_earlier_go_marked_sent_when_the_box_still_held_its_text_is_repaired() {
 }
 
 #[test]
+fn a_replaced_hint_and_a_deleted_gmail_draft_are_repaired_to_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lens.db");
+    let chat_key = "com.anthropic.claudefordesktop|Claude|AXWindow > AXTextArea|Prompt";
+    let gmail = SurfaceInfo { bundle_id: "com.apple.Safari".into(), app_name: "Safari".into(), window_title: "Position - me@gmail.com - Gmail".into(),
+        url: Some("https://mail.google.com/mail/u/0/#inbox/x".into()), is_browser: true, is_private_window: false };
+    let mail_key = "com.apple.Safari|Position - me@gmail.com - Gmail|AXWebArea > AXTextArea|Message Body";
+    let fill = |s: &mut Store, at: f64, bundle: &str, before: &str, draft: &str| {
+        s.log_event(&NewEvent { at, kind: "fill".into(), bundle_id: Some(bundle.into()), app_name: None, surface_id: None, snapshot_id: None,
+            edit_id: None, detail: serde_json::json!({ "ok": true, "ms": 2000, "field_before": before, "draft": draft }) }).unwrap();
+    };
+    {
+        let mut s = Store::open(&path).unwrap();
+        // Gmail: the draft deleted 5 s after the fill wrote it; then the hint replaced by the next fill.
+        fill(&mut s, 200.0, "com.apple.Safari", "\n", "Thanks, Ryan. Talk later!");
+        s.record_edit(&session("a", mail_key, "Thanks, Ryan. Talk later!", &[], Outcome::Cleared, 205.0), &gmail, Some("AXTextArea")).unwrap();
+        fill(&mut s, 220.0, "com.apple.Safari", "tell him about the slides", "Hi Ryan, I prepared the slides");
+        s.record_edit(&session("b", mail_key, "tell him about the slides", &[], Outcome::Cleared, 224.0), &gmail, Some("AXTextArea")).unwrap();
+        // Claude: a fill draft accepted and sent from the box stays sent.
+        fill(&mut s, 300.0, "com.anthropic.claudefordesktop", "\n", "Please rebuild and run the suite");
+        s.record_edit(&session("c", chat_key, "Please rebuild and run the suite", &[], Outcome::Cleared, 303.0), &claude(), Some("AXTextArea")).unwrap();
+    }
+    rusqlite::Connection::open(&path).unwrap().execute("DELETE FROM meta WHERE key='repair_fill_clears_v1'", []).unwrap();
+    let s = Store::open(&path).unwrap();
+    let rows: Vec<(f64, String)> = s.recent_edits(0.0, 10).unwrap().into_iter().map(|e| (e.updated_at, e.outcome)).collect();
+    assert_eq!(rows, vec![(303.0, "cleared".into()), (224.0, "blurred".into()), (205.0, "blurred".into())]);
+}
+
+#[test]
 fn typing_in_secret_fields_recorded_before_the_rule_is_never_returned() {
     let (_d, mut s) = temp_store();
     let safari = SurfaceInfo { bundle_id: "com.apple.Safari".into(), app_name: "Safari".into(), window_title: "Login".into(), url: None, is_browser: true, is_private_window: false };

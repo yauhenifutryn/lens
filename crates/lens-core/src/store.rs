@@ -362,6 +362,7 @@ impl Store {
         self.repair_gmail_sends()?;
         self.repair_duplicate_sends()?;
         self.repair_superseded_seen()?;
+        self.repair_fill_clears()?;
         const KEY: &str = "repair_newline_sends_v1";
         let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
         if done.is_some() {
@@ -526,6 +527,46 @@ impl Store {
         for &id in &ids {
             tx.execute("UPDATE edits SET outcome='blurred' WHERE id=?1", [id])?;
             tx.execute("DELETE FROM events WHERE edit_id=?1 AND kind='typing_sent_seen'", [id])?;
+            tx.execute("UPDATE events SET detail=json_set(detail, '$.outcome', 'blurred') WHERE edit_id=?1 AND kind='typing_end'", [id])?;
+        }
+        tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   params![KEY, ids.len().to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One-time repair (2026-12-19): around Lens's own fill, an emptied box was stored as a send when
+    /// it was the hint the fill replaced, or a draft deleted from a Gmail body (Gmail closes the box
+    /// on send instead). Neither was sent.
+    fn repair_fill_clears(&self) -> Result<()> {
+        const KEY: &str = "repair_fill_clears_v1";
+        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT e.id, e.after_text, s.window_title, s.url,
+                    coalesce(json_extract(f.detail, '$.field_before'), ''), coalesce(json_extract(f.detail, '$.draft'), '')
+             FROM edits e JOIN surfaces s ON s.id=e.surface_id JOIN events f
+               ON f.kind='fill' AND f.bundle_id=s.bundle_id
+              AND e.updated_at BETWEEN f.at - coalesce(json_extract(f.detail, '$.ms'), 0) / 1000.0 - 1 AND f.at + ?1
+             WHERE e.outcome='cleared'
+               AND NOT EXISTS (SELECT 1 FROM events v WHERE v.edit_id=e.id AND v.kind='typing_sent_seen')",
+        )?;
+        let rows: Vec<(i64, String, String, Option<String>, String, String)> = st
+            .query_map([crate::fill::FILL_SETTLE_S], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+            .collect::<Result<_>>()?;
+        drop(st);
+        let w = crate::edits::words;
+        let mut ids: Vec<i64> = rows.into_iter().filter(|(_, after, title, url, hint, draft)| {
+            let a = w(after);
+            !a.is_empty() && (a == w(hint) || (crate::edits::is_gmail(title, url.as_deref()) && a == w(draft)))
+        }).map(|r| r.0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let tx = self.conn.unchecked_transaction()?;
+        for &id in &ids {
+            tx.execute("UPDATE edits SET outcome='blurred' WHERE id=?1", [id])?;
             tx.execute("UPDATE events SET detail=json_set(detail, '$.outcome', 'blurred') WHERE edit_id=?1 AND kind='typing_end'", [id])?;
         }
         tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

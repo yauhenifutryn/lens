@@ -86,6 +86,57 @@ impl Hotkey {
     }
 }
 
+/// How long after Lens's own fill an emptied box in that app can still be the fill at work.
+pub const FILL_SETTLE_S: f64 = 20.0;
+
+#[derive(Debug, Clone, Default)]
+struct FillMark {
+    start: f64,
+    end: Option<f64>,
+    hint: String,
+    draft: String,
+}
+
+/// What Lens's own fill last did in each app: the hint it replaced and the draft it wrote. The
+/// capture engine uses it to tell the fill at work from the user sending, and to pair each draft
+/// with what the user finally sent.
+#[derive(Debug, Default)]
+pub struct FillMarks(std::sync::Mutex<std::collections::HashMap<String, FillMark>>);
+
+impl FillMarks {
+    /// A fill began on a field holding `hint` (empty when there was none).
+    pub fn start(&self, bundle_id: &str, at: f64, hint: &str) {
+        if let Ok(mut m) = self.0.lock() {
+            m.insert(bundle_id.to_string(), FillMark { start: at, end: None, hint: hint.to_string(), draft: String::new() });
+        }
+    }
+
+    /// The fill finished and inserted `draft` (empty when it failed).
+    pub fn end(&self, bundle_id: &str, at: f64, draft: &str) {
+        if let Ok(mut m) = self.0.lock()
+            && let Some(e) = m.get_mut(bundle_id) {
+                e.end = Some(at);
+                e.draft = draft.to_string();
+            }
+    }
+
+    /// Whether `text`, emptied from a box in this app at `t`, is the hint the fill replaced
+    /// (during the fill or shortly after): the fill at work, never a send.
+    pub fn replaced_hint(&self, bundle_id: &str, t: f64, text: &str) -> bool {
+        let Ok(m) = self.0.lock() else { return false };
+        m.get(bundle_id).is_some_and(|f| {
+            let w = crate::edits::words(text);
+            t >= f.start - 1.0 && t <= f.end.unwrap_or(f.start + 60.0) + FILL_SETTLE_S && !w.is_empty() && w == crate::edits::words(&f.hint)
+        })
+    }
+
+    /// The last draft written in this app, with when it was written.
+    pub fn last_draft(&self, bundle_id: &str) -> Option<(f64, String)> {
+        let m = self.0.lock().ok()?;
+        m.get(bundle_id).filter(|f| !f.draft.is_empty()).map(|f| (f.end.unwrap_or(f.start), f.draft.clone()))
+    }
+}
+
 /// The focused field at the moment of the hotkey. `value` is already redacted by the caller.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FieldTarget {

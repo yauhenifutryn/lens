@@ -181,6 +181,9 @@ pub fn run() -> ExitCode {
     let capture_log = log.clone();
     let capture_config = config.clone();
     let capture_paused = paused.clone();
+    // When Lens's own fill runs: an emptied box then is not taken for a send.
+    let fill_marks = Arc::new(lens_core::fill::FillMarks::default());
+    let capture_marks = fill_marks.clone();
     std::thread::Builder::new()
         .name("lens-capture".into())
         .spawn(move || {
@@ -195,6 +198,7 @@ pub fn run() -> ExitCode {
             let l = capture_log.clone();
             engine.set_logger(Box::new(move |m| l.line(m)));
             engine.set_pause_flag(capture_paused);
+            engine.set_fill_marks(capture_marks);
             engine.run(rx, &STOP);
             capture_log.line("daemon stopped");
             std::process::exit(0);
@@ -230,14 +234,20 @@ pub fn run() -> ExitCode {
         let log_fn: lens_macos::fill::LogFn = Arc::new(move |m: &str| l.line(m));
         let fill_settings = config.fill.clone();
         let redactor = Arc::new(lens_core::redact::Redactor::new());
+        let start_marks = fill_marks.clone();
         let generator: lens_macos::fill::Generator = Arc::new(move |field| {
+            start_marks.start(&field.bundle_id, lens_core::now(), &field.value);
             let mut field = field.clone();
             field.value = redactor.redact(&field.value).0;
             let ctx = crate::openai::context(&fill_settings);
             let d = crate::openai::draft(&field, &ctx, &fill_settings)?;
             Ok((d.text, serde_json::json!({ "model": d.model, "model_ms": d.ms, "prompt_chars": d.context_chars, "replace_field": d.replace })))
         });
-        let sink: lens_macos::fill::Sink = Arc::new(|r| {
+        let end_marks = fill_marks.clone();
+        let sink: lens_macos::fill::Sink = Arc::new(move |r| {
+            if let Some(b) = r["bundle_id"].as_str() {
+                end_marks.end(b, lens_core::now(), r["draft"].as_str().unwrap_or(""));
+            }
             if let Ok(mut s) = Store::open(&Paths::database()) {
                 let _ = s.log_event(&lens_core::store::NewEvent {
                     at: lens_core::now(),

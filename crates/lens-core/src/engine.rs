@@ -72,6 +72,7 @@ pub struct Engine<R: Reader> {
     loading_since: Option<f64>,
     /// Set by the person (menu bar "Pause capture"); checked before every read.
     user_paused: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    fill_marks: Option<std::sync::Arc<crate::fill::FillMarks>>,
     /// The last allowed (redacted) surface per process, used to attribute typing.
     surface_by_pid: HashMap<i32, (i64, SurfaceInfo)>,
     last_focus_key: Option<String>,
@@ -102,6 +103,7 @@ impl<R: Reader> Engine<R> {
             paused_reason: None,
             loading_since: None,
             user_paused: None,
+            fill_marks: None,
             surface_by_pid: HashMap::new(),
             last_focus_key: None,
             sessions: HashMap::new(),
@@ -151,6 +153,11 @@ impl<R: Reader> Engine<R> {
                 self.debouncer.push(Trigger::Value, sig.at, self.settings.value_debounce);
             }
         }
+    }
+
+    /// Shares when Lens's own fill runs, so an emptied box then is not taken for a send.
+    pub fn set_fill_marks(&mut self, marks: std::sync::Arc<crate::fill::FillMarks>) {
+        self.fill_marks = Some(marks);
     }
 
     /// Shares the "paused by the person" flag (menu bar). While set, nothing is read or stored.
@@ -527,7 +534,22 @@ impl<R: Reader> Engine<R> {
 
     /// Stores the final state of sessions the tracker closed and logs `typing_end`.
     fn drain_edits(&mut self) {
-        for s in self.edits.drain_closed() {
+        for mut s in self.edits.drain_closed() {
+            // An emptied box is not always a send. The hint Lens's own fill replaced never is; and in an
+            // email body (Gmail closes the box on send) it counts only once the thread or the "Message
+            // sent" notice shows it.
+            if s.outcome == crate::edits::Outcome::Cleared && !crate::edits::is_search_field(&s.field_key)
+                && let Some(meta) = self.sessions.get(&s.id)
+            {
+                if self.fill_marks.as_ref().is_some_and(|m| m.replaced_hint(&meta.surface.bundle_id, s.updated_at, &s.after)) {
+                    s.outcome = crate::edits::Outcome::Blurred;
+                    s.after.clear();
+                    self.count("typing hint replaced by fill");
+                } else if crate::edits::is_gmail(&meta.surface.window_title, meta.surface.url.as_deref()) {
+                    s.outcome = crate::edits::Outcome::Blurred;
+                    self.count("typing clear held until seen");
+                }
+            }
             // A box read again with text it already sent (from another tab's title, so another field
             // key) empties in one step with no typing of its own: a misread, not a second send.
             if s.outcome == crate::edits::Outcome::Cleared && s.before == s.after && s.edit_count <= 1

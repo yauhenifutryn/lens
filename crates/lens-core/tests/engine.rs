@@ -477,6 +477,81 @@ fn a_message_left_and_then_sent_from_the_box_counts_once() {
     assert_eq!(seen, 0);
 }
 
+/// A fill pastes `draft` into an empty composer, then the box is emptied at `clear_at`.
+fn fill_then_clear(e: &mut Engine<FakeReader>, r: &FakeReader, marks: &std::sync::Arc<lens_core::fill::FillMarks>, draft: &str, clear_at: f64) {
+    r.0.borrow_mut().field = Some(FieldRead { focus: composer(), value: "\n".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 5, 110.0), 110.0);
+    marks.start("com.openai.chat", 110.5, "");
+    r.0.borrow_mut().field.as_mut().unwrap().value = draft.into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 112.0), 112.0);
+    marks.end("com.openai.chat", 112.1, draft);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, clear_at), clear_at);
+}
+
+#[test]
+fn the_hint_a_fill_replaces_is_not_a_send() {
+    let (_d, r, mut e) = setup();
+    let marks = std::sync::Arc::new(lens_core::fill::FillMarks::default());
+    e.set_fill_marks(marks.clone());
+    r.0.borrow_mut().app = Some(chatgpt());
+    r.0.borrow_mut().window = Some(chat(&["Ryan: see you at 5"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 100.0), 100.0);
+    e.tick(100.2);
+    type_into(&mut e, &r, composer(), &[(111.0, "tell him about"), (112.0, "tell him about the slides")]);
+    // The fill replaces the hint: the box empties, then holds the draft, which stays unsent.
+    marks.start("com.openai.chat", 113.0, "tell him about the slides");
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 114.0), 114.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "Hi Ryan, I prepared the slides for our call".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 114.1), 114.1);
+    marks.end("com.openai.chat", 114.2, "Hi Ryan, I prepared the slides for our call");
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 118.0), 118.0);
+    e.tick(118.2);
+    e.tick(400.0);
+    let edits = e.store().recent_edits(0.0, 10).unwrap();
+    assert!(edits.iter().all(|x| x.outcome != "cleared"), "neither the hint nor the unsent draft is a send: {edits:?}");
+}
+
+#[test]
+fn a_fill_draft_sent_from_the_box_counts_once_the_chat_shows_it() {
+    let (_d, r, mut e) = setup();
+    let marks = std::sync::Arc::new(lens_core::fill::FillMarks::default());
+    e.set_fill_marks(marks.clone());
+    r.0.borrow_mut().app = Some(chatgpt());
+    r.0.borrow_mut().window = Some(chat(&["Ryan: see you at 5"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 100.0), 100.0);
+    e.tick(100.2);
+    fill_then_clear(&mut e, &r, &marks, "Thanks, Ryan. Talk to you later today!", 115.0);
+    r.0.borrow_mut().window = Some(chat(&["Ryan: see you at 5", "Thanks, Ryan. Talk to you later today!"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 116.0), 116.0);
+    e.tick(116.2);
+    let sent: Vec<String> = e.store().recent_edits(0.0, 10).unwrap().into_iter().filter(|x| x.outcome == "cleared").map(|x| x.after).collect();
+    assert_eq!(sent, vec!["Thanks, Ryan. Talk to you later today!".to_string()]);
+}
+
+#[test]
+fn an_emptied_email_body_is_not_a_send_without_gmail_confirming() {
+    // Gmail closes the reply box on send; a body emptied while the box stays was deleted.
+    let (_d, r, mut e) = setup();
+    let body = FocusInfo { role: "AXTextArea".into(), subrole: None, name: Some("Message Body".into()), path: "AXWebArea > AXGroup > AXTextArea".into() };
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(gmail_window(&["Ryan Anderson", "Talk later today"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 100.0), 100.0);
+    e.tick(100.2);
+    r.0.borrow_mut().field = Some(FieldRead { focus: body, value: "".into() });
+    e.on_signal(&sig(SignalKind::FocusChanged, 1, 101.0), 101.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "tell him about the slides".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 1, 105.0), 105.0);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 1, 106.0), 106.0);
+    e.on_signal(&sig(SignalKind::AppActivated, 1, 108.0), 108.0);
+    e.tick(108.2);
+    e.tick(400.0);
+    let edits = e.store().recent_edits(0.0, 10).unwrap();
+    assert!(edits.iter().all(|x| x.outcome != "cleared"), "{edits:?}");
+}
+
 #[test]
 fn a_one_time_code_is_kept_out_of_typing_and_window_text() {
     let (_d, r, mut e) = setup();
