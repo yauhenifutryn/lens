@@ -39,10 +39,9 @@ snapshots (what it said before, what changed), and edit_ids for the full text of
 about a document: search_memory, then get_snapshot on the best hit with around= or all_versions=true.\n\nTyping \
 carries a status: 'sent' means the message left the box (the field emptied, or the text then appeared in the \
 conversation); 'not sent' means it was left in the field or abandoned. Call something sent only when its status is \
-sent.\n\nRules: times are local. A search passage is the page's own text, word for word (… marks a cut): \
-quote it and cite its id when it holds the whole answer; when the question wants several facts (who all, \
-every item, what exactly was sent) or the passage is cut (…) near the answer, open get_snapshot. Snippets and \
-summaries are partial: check them with get_snapshot before quoting exact wording or numbers. If Lens has nothing, say so instead of guessing. If the user asks whether Lens \
+sent.\n\nRules: times are local. Passages, snippets and summaries are partial: they show where the answer is. \
+Before answering with exact wording, numbers, names or what was sent, open get_snapshot on the best hit (around= \
+the same words keeps it short) and cite snapshot ids. If Lens has nothing, say so instead of guessing. If the user asks whether Lens \
 works, call current_context and attention and report exactly what came back, including empty results and errors.";
 
 pub(crate) fn when(t: f64) -> String {
@@ -532,10 +531,10 @@ actually on screen; reading the session beats searching when you know the time a
     #[tool(description = "Search the user's own screen history in Lens (everything they saw or typed on their Mac, all history) for a topic, person, phrase, page or message. \
 Matching is forgiving: every word first, then other forms of the words, then most of the words (each hit's `matched` says which). \
 One hit per page or window: `versions` is how many snapshots of it matched, and first_seen/last_seen span them. \
-Every hit has a `passage`: the page's own text, word for word, where the query words are densest (longer for the top 3); \
-quote it directly. Narrow with app, domain, since, until; sort='newest' for the latest mention. Typing hits (kind edit) \
-give the typed text and status (sent or not sent). Open get_snapshot (around= the same words) only when the passage \
-does not hold the answer, e.g. a long document or the rest of a conversation.")]
+Every hit has a `passage`: the page's own text where the query words are densest (longer for the top 3), enough to \
+pick the right hit. Narrow with app, domain, since, until; sort='newest' for the latest mention. Typing hits (kind edit) \
+give the typed text and status (sent or not sent). Before quoting details, open get_snapshot on the best hit with \
+around= the same words.")]
     fn search_memory(&self, Parameters(a): Parameters<SearchArgs>) -> String {
         let t0 = std::time::Instant::now();
         out("search_memory", t0, (|| {
