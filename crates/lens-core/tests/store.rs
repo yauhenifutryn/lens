@@ -581,3 +581,16 @@ fn draft_stats_count_what_became_of_lens_drafts() {
     assert_eq!((st.lens_drafts, st.sent_as_is, st.edited_sent, st.not_sent), (3, 1, 1, 1));
     assert!((st.mean_edit_ratio - (1.0 / 6.0) / 2.0).abs() < 1e-6, "{}", st.mean_edit_ratio);
 }
+
+#[test]
+fn session_for_a_web_app_finds_its_browser_windows_by_title_or_address() {
+    let (_d, mut s) = temp_store();
+    let safari = |t: &str, u: &str| SurfaceInfo { app_name: "Safari".into(), ..surface(t, Some(u), "com.apple.Safari") };
+    s.record_snapshot(&input_on("thread about the venue", safari("executive-board (Channel) - Slack", "https://app.slack.com/client/T1/C1"), ""), 100.0).unwrap();
+    s.record_snapshot(&input_on("an unrelated article", safari("News", "https://example.com/a"), ""), 150.0).unwrap();
+    s.record_snapshot(&input_on("inbox listing", safari("Inbox (3) - mail", "https://mail.google.com/mail/u/0/"), ""), 200.0).unwrap();
+    let texts = |app: &str| s.session(app, 50.0, 400.0, 10).unwrap().into_iter().map(|r| r.text).collect::<Vec<_>>();
+    assert_eq!(texts("Slack"), vec!["thread about the venue"]);
+    assert_eq!(texts("Safari").len(), 3, "a real app name still wins");
+    assert_eq!(s.apps_between(50.0, 400.0).unwrap(), vec![("Safari".to_string(), 3)]);
+}

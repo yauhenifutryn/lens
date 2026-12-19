@@ -1042,7 +1042,27 @@ impl Store {
              WHERE lower(s.app_name)=lower(?1) AND n.last_seen_at >= ?2 AND n.first_seen_at <= ?3
              ORDER BY n.first_seen_at ASC LIMIT ?4"
         ))?;
-        st.query_map(params![app_name, from, to, limit], snapshot_row)?.collect()
+        let rows: Vec<SnapshotRow> = st.query_map(params![app_name, from, to, limit], snapshot_row)?.collect::<Result<_>>()?;
+        if !rows.is_empty() || app_name.trim().len() < 3 {
+            return Ok(rows);
+        }
+        // A web app (Slack, Gmail, Notion in a browser): its windows by title or address.
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {SNAPSHOT_COLUMNS} FROM snapshots n JOIN surfaces s ON s.id=n.surface_id
+             WHERE (instr(lower(s.window_title), lower(?1)) > 0 OR instr(lower(coalesce(s.url, '')), lower(?1)) > 0)
+               AND n.last_seen_at >= ?2 AND n.first_seen_at <= ?3
+             ORDER BY n.first_seen_at ASC LIMIT ?4"
+        ))?;
+        st.query_map(params![app_name.trim(), from, to, limit], snapshot_row)?.collect()
+    }
+
+    /// Apps with snapshots in a time window, most snapshots first.
+    pub fn apps_between(&self, from: f64, to: f64) -> Result<Vec<(String, i64)>> {
+        let mut st = self.conn.prepare(
+            "SELECT s.app_name, count(*) FROM snapshots n JOIN surfaces s ON s.id=n.surface_id
+             WHERE n.last_seen_at >= ?1 AND n.first_seen_at <= ?2 GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 12",
+        )?;
+        st.query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     }
 
     /// The app's chrome lines, learned from the latest text of up to 20 of its distinct windows.

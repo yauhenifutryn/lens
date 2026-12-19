@@ -518,7 +518,13 @@ actually on screen; reading the session beats searching when you know the time a
                 v["only_new_lines"] = json!(only_new);
                 v
             }).filter(|v| !(a.around.is_some() && v["text"] == "")).collect();
-            Ok(json!({ "app": a.app, "from": when(from), "to": when(to), "snapshots": snaps }))
+            let mut v = json!({ "app": a.app, "from": when(from), "to": when(to), "snapshots": snaps });
+            if rows.is_empty() {
+                let apps: Vec<String> = s.apps_between(from, to).unwrap_or_default().into_iter().map(|(n, c)| format!("{n} ({c})")).collect();
+                v["hint"] = json!(if apps.is_empty() { "nothing was captured in this time window: widen it, or check the time with timeline".to_string() }
+                    else { format!("no window of '{}' in this time; apps with records then: {}", a.app, apps.join(", ")) });
+            }
+            Ok(v)
         })())
     }
 
@@ -595,8 +601,25 @@ this morning'. Open get_snapshot edit_ids for a long text in full.")]
                 })
                 .collect();
             let total = kept.len();
-            Ok(json!({ "from": when(from), "to": when(to), "total": total, "shown": total.min(limit),
-                "typing": kept.into_iter().take(limit).collect::<Vec<_>>() }))
+            // A day of typing can run to 150K characters: keep each text short (the full one is a
+            // get_snapshot edit_ids call away) and the whole result within a budget, newest first.
+            let mut used = 0;
+            let shown: Vec<Value> = kept.into_iter().take(limit).map(|mut v| {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("outcome");
+                    o.remove("started");
+                    if let Some(t) = o.get("text").and_then(|t| t.as_str()).map(str::to_string) && t.chars().count() > 280 {
+                        o.insert("chars".into(), json!(t.chars().count()));
+                        o.insert("text".into(), json!(clip(&t, 280)));
+                    }
+                }
+                v
+            }).take_while(|v| { used += v.to_string().len(); used <= 16000 }).collect();
+            let mut out = json!({ "from": when(from), "to": when(to), "total": total, "shown": shown.len(), "typing": shown });
+            if out["shown"].as_u64().unwrap_or(0) < total as u64 {
+                out["more"] = json!("narrow with app, status or a shorter window to see the rest");
+            }
+            Ok(out)
         })())
     }
 
@@ -619,7 +642,30 @@ this morning'. Open get_snapshot edit_ids for a long text in full.")]
                 (None, Some(t)) => s.events(t - minutes * 60.0, t, 2000),
                 (None, None) => s.events(lens_core::now() - minutes * 60.0, f64::MAX, 2000),
             }.map_err(|e| e.to_string())?;
-            Ok(json!({ "anchor_event_id": anchor, "until": at.map(when), "events": compact_events(&events) }))
+            // Four hours of events run to 170K characters. Leave out what repeats (typing_start, which
+            // typing_end follows; a detail that only restates title and url) and keep the newest events,
+            // the ones nearest the moment asked about, within a budget.
+            let mut evs: Vec<Value> = compact_events(&events).into_iter().filter(|v| v["kind"] != "typing_start").map(|mut v| {
+                if let Some(d) = v.get_mut("detail").and_then(|d| d.as_object_mut()) {
+                    d.remove("title");
+                    d.remove("url");
+                    d.remove("role");
+                }
+                if v["detail"].as_object().is_some_and(|d| d.is_empty()) && let Some(o) = v.as_object_mut() {
+                    o.remove("detail");
+                }
+                v
+            }).collect();
+            let mut used = 0;
+            let keep = evs.iter().rev().take_while(|v| { used += v.to_string().len(); used <= 16000 }).count();
+            let omitted = evs.len() - keep;
+            evs.drain(..omitted);
+            let mut v = json!({ "anchor_event_id": anchor, "until": at.map(when), "events": evs });
+            if omitted > 0 {
+                v["earlier_omitted"] = json!(omitted);
+                v["more"] = json!("earlier events left out: ask again with a smaller minutes, or at= an earlier time");
+            }
+            Ok(v)
         })())
     }
 
