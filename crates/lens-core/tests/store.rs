@@ -690,3 +690,23 @@ fn invisible_direction_marks_in_app_names_do_not_break_the_app_filter() {
     assert_eq!(hits[0].app_name, "WhatsApp");
     assert_eq!(hits[0].window_title, "WhatsApp");
 }
+
+#[test]
+fn a_page_hit_shows_its_latest_matching_version_not_an_earlier_denser_one() {
+    let (_d, mut s) = temp_store();
+    let chat = || surface("Venture notes", Some("app://-/index.html"), "com.openai.codex");
+    // An early, short reply matches the words densely; the chat later grows a new reply and the
+    // old one scrolls off (a different page text each time, so they are separate versions).
+    let early = "Ask one partner to cover dinner. I'd test Market One Capital first.";
+    let late = "Who I'd ask first to cover dinner\n1. Market One Capital via Adam, the warmest ask\n2. Inovo via Patryk\n3. Credo Ventures, builders beyond Warsaw\nDraft for Dawid: Inovo could cover dinner";
+    let a = s.record_snapshot(&input_on(early, chat(), ""), 100.0).unwrap().snapshot_id;
+    let b = s.record_snapshot(&input_on(late, chat(), ""), 5000.0).unwrap().snapshot_id;
+    assert_ne!(a, b);
+    let hits = s.search_with("cover dinner market capital", &lens_core::store::SearchFilter::default(), 10).unwrap();
+    assert_eq!(hits.len(), 1, "one hit per page");
+    assert_eq!(hits[0].id, b, "the latest version that matches");
+    assert_eq!(hits[0].versions, 2);
+    // Asked about the time of the early reply: that version.
+    let then = lens_core::store::SearchFilter { until: Some(200.0), ..Default::default() };
+    assert_eq!(s.search_with("cover dinner market capital", &then, 10).unwrap()[0].id, a);
+}

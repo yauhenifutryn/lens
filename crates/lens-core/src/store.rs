@@ -1546,7 +1546,7 @@ impl Store {
             snaps.retain(|h| on_domain(h.url.as_deref(), d));
             edits.retain(|h| on_domain(h.url.as_deref(), d));
         }
-        // One hit per page: its best (or newest) snapshot, spanning every matching snapshot of it.
+        // One hit per page, ranked by its best snapshot, spanning every matching snapshot of it.
         let mut pages: Vec<SearchHit> = Vec::new();
         for h in snaps {
             if !pages.iter().any(|p| same_page(p, &h)) {
@@ -1562,12 +1562,28 @@ impl Store {
              WHERE snapshots_fts MATCH ?1 AND (n.surface_id=?2 OR (s.app_name=?5 AND s.window_title=?6 AND s.url IS ?7))
                AND n.last_seen_at >= ?3 AND n.first_seen_at <= ?4",
         )?;
+        let mut latest_match = self.conn.prepare(
+            "SELECT n.id FROM snapshots_fts JOIN snapshots n ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
+             WHERE snapshots_fts MATCH ?1 AND (n.surface_id=?2 OR (s.app_name=?5 AND s.window_title=?6 AND s.url IS ?7))
+               AND n.last_seen_at >= ?3 AND n.first_seen_at <= ?4
+             ORDER BY n.last_seen_at DESC LIMIT 1",
+        )?;
         for p in &mut pages {
             let (n, a, b): (i64, Option<f64>, Option<f64>) = span.query_row(
                 params![q, p.surface_id, since, until, p.app_name, p.window_title, p.url], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             p.versions = n.max(1);
             p.first_seen = a.unwrap_or(p.first_seen);
             p.last_seen = b.unwrap_or(p.last_seen);
+            // A page seen in several versions (a chat that kept growing) is shown by its latest
+            // version that still matches, not an earlier one that only scored a bit higher: the
+            // earlier reply is usually superseded by what came after it. The page keeps its rank.
+            if n > 1 {
+                let latest: Option<i64> = latest_match.query_row(
+                    params![q, p.surface_id, since, until, p.app_name, p.window_title, p.url], |r| r.get(0)).optional()?;
+                if let Some(id) = latest {
+                    p.id = id;
+                }
+            }
         }
         let mut hits = pages;
         hits.extend(edits);
