@@ -855,3 +855,19 @@ fn a_screen_that_keeps_changing_is_read_at_full_speed() {
     }
     assert!(r.0.borrow().budgets.len() >= 19, "{}", r.0.borrow().budgets.len());
 }
+
+#[test]
+fn the_loop_sleeps_until_there_is_work_on_a_still_screen() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(notes());
+    r.0.borrow_mut().window = Some(window("Plan", None, &["the same text all along"]));
+    // The daemon loop: sleep until the next wakeup (at most a second), then tick.
+    let (mut now, mut turns) = (100.0, 0);
+    while now < 130.0 && turns < 1000 {
+        r.0.borrow_mut().idle = now - 100.0;
+        now += (e.next_wakeup(now) - now).clamp(0.001, 1.0);
+        e.tick(now);
+        turns += 1;
+    }
+    assert!(turns <= 60, "{turns} turns in 30 s: the loop is spinning");
+}

@@ -204,9 +204,10 @@ impl<R: Reader> Engine<R> {
         (base * f64::from(1 + self.still_polls.min(STILL_MAX_STEPS - 1))).min(self.settings.continuity_gap / 2.0).max(base)
     }
 
-    /// Absolute time of the next scheduled work.
-    pub fn next_wakeup(&self, _now: f64) -> f64 {
-        let poll = self.last_capture_at + self.settings.poll_interval;
+    /// Absolute time of the next scheduled work. Must agree with `tick`: a time already past at
+    /// which `tick` does nothing makes the daemon loop spin.
+    pub fn next_wakeup(&self, now: f64) -> f64 {
+        let poll = self.last_capture_at + self.poll_wait(now);
         // A pending event capture replaces the poll.
         self.debouncer.deadline().unwrap_or(poll)
     }
