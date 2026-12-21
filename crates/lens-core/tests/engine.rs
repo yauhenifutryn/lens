@@ -795,3 +795,63 @@ fn a_draft_cut_from_one_chat_and_sent_in_another_counts_once_where_it_was_sent()
     let sent: Vec<(String, String)> = e.store().recent_edits(0.0, 20).unwrap().into_iter().filter(|x| x.outcome == "cleared").map(|x| (x.window_title, x.after)).collect();
     assert_eq!(sent, vec![("Chat B".to_string(), "why did we add slide three".to_string())]);
 }
+
+#[test]
+fn terminal_output_is_not_typing_but_its_text_is_kept() {
+    let (_d, r, mut e) = setup();
+    let term = app(9, "com.googlecode.iterm2", "iTerm2");
+    let area = FocusInfo { role: "AXTextArea".into(), subrole: None, name: Some("shell".into()), path: "AXWindow > AXTextArea".into() };
+    r.0.borrow_mut().app = Some(term);
+    for (i, out) in ["$ cargo test", "$ cargo test\nrunning 10 tests", "$ cargo test\nrunning 10 tests\ntest result: ok"].iter().enumerate() {
+        let lines: Vec<&str> = out.lines().collect();
+        let mut w = window("zsh", None, &lines);
+        w.lines_without_focused = vec![];
+        w.focused = Some(area.clone());
+        r.0.borrow_mut().window = Some(w);
+        r.0.borrow_mut().field = Some(FieldRead { focus: area.clone(), value: out.to_string() });
+        let at = 10.0 + i as f64 * 2.0;
+        e.on_signal(&sig(if i == 0 { SignalKind::AppActivated } else { SignalKind::ValueChanged }, 9, at), at);
+        e.tick(at + 1.2);
+    }
+    assert_eq!(e.store().status().unwrap().edit_count, 0);
+    assert_eq!(e.store().search("test result", 10).unwrap().len(), 1);
+}
+
+#[test]
+fn a_still_screen_is_read_less_often_until_something_happens() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(safari());
+    r.0.borrow_mut().window = Some(window("Docs", Some("https://docs.example.com"), &["A page someone is reading"]));
+    // Nobody touches anything for 30 s: `idle` grows with the clock.
+    let reads = |e: &mut Engine<FakeReader>, from: f64, touched: Option<f64>| {
+        let before = r.0.borrow().budgets.len();
+        let mut t = from;
+        while t < from + 30.0 {
+            r.0.borrow_mut().idle = touched.unwrap_or(t - from);
+            e.tick(t);
+            t += 0.5;
+        }
+        r.0.borrow().budgets.len() - before
+    };
+    let still = reads(&mut e, 100.0, None);
+    let active = reads(&mut e, 200.0, Some(0.1));
+    assert!(active >= 19, "reading speed is unchanged while the user moves: {active}");
+    assert!(still <= 9, "{still}");
+    // Viewing time still counts as one continuous visit.
+    let row = &e.store().recent(0.0, 10).unwrap()[0];
+    assert!(row.duration >= 50.0, "{}", row.duration);
+}
+
+#[test]
+fn a_screen_that_keeps_changing_is_read_at_full_speed() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(safari());
+    let mut t = 100.0;
+    while t < 130.0 {
+        r.0.borrow_mut().idle = t - 100.0;
+        r.0.borrow_mut().window = Some(window("Meet", Some("https://meet.google.com/abc"), &["Captions are on", "People in the call", &format!("caption number {t} spoken by someone")]));
+        e.tick(t);
+        t += 0.5;
+    }
+    assert!(r.0.borrow().budgets.len() >= 19, "{}", r.0.borrow().budgets.len());
+}

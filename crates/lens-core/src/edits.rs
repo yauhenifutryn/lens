@@ -171,6 +171,34 @@ impl EditSession {
     }
 }
 
+/// Deleted text is kept exactly up to this many bytes per session.
+const FRAGMENTS_EXACT: usize = 4_000;
+/// Past that, only distinct lines are kept, newest first, up to this many bytes.
+const FRAGMENTS_MAX: usize = 20_000;
+
+/// Deleted fragments as they are stored. A field whose whole content is redrawn (a terminal, a
+/// generated document) "deletes" nearly the same screen on every change: past FRAGMENTS_EXACT each
+/// line is kept once. The latest fragment stays whole, so a backspace run can still grow it.
+pub fn compact_fragments(frags: &[String]) -> Vec<String> {
+    if frags.iter().map(String::len).sum::<usize>() <= FRAGMENTS_EXACT {
+        return frags.to_vec();
+    }
+    let Some((last, rest)) = frags.split_last() else { return vec![] };
+    let mut seen = std::collections::HashSet::new();
+    let mut used = 0;
+    let mut lines: Vec<&str> = rest.iter().rev().flat_map(|f| f.lines().rev()).map(str::trim)
+        .filter(|l| !l.is_empty() && seen.insert(*l))
+        .take_while(|l| { used += l.len() + 1; used <= FRAGMENTS_MAX })
+        .collect();
+    lines.reverse();
+    let mut out = Vec::new();
+    if !lines.is_empty() {
+        out.push(lines.join("\n"));
+    }
+    out.push(last.clone());
+    out
+}
+
 pub struct EditTracker {
     pub idle_gap: f64,
     baselines: HashMap<String, String>,
@@ -244,7 +272,12 @@ impl EditTracker {
                 }
                 // Forward-delete run.
                 (true, Some(l), Some(frag)) if h.location == l => frag.push_str(&h.deleted),
-                _ => s.deleted_fragments.push(h.deleted.clone()),
+                _ => {
+                    s.deleted_fragments.push(h.deleted.clone());
+                    if s.deleted_fragments.len() > 1 {
+                        s.deleted_fragments = compact_fragments(&s.deleted_fragments);
+                    }
+                }
             }
             if h.inserted.is_empty() {
                 self.last_deletion.insert(field_key.to_string(), h.location);

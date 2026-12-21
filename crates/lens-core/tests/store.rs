@@ -256,7 +256,6 @@ fn search_any_matches_any_term_within_the_window() {
     let hits = s.search_any(&["uw".to_string(), "nothing".to_string()], now - 7.0 * 86400.0, 10).unwrap();
     assert_eq!(hits.len(), 1, "any term matches, older than the window does not");
     assert_eq!(hits[0].window_title, "rooms");
-    assert!(hits[0].snippet.contains("[UW]"));
     assert!(s.search_any(&[], 0.0, 10).unwrap().is_empty());
 }
 
@@ -710,4 +709,94 @@ fn a_page_hit_shows_its_latest_matching_version_not_an_earlier_denser_one() {
     // Asked about the time of the early reply: that version.
     let then = lens_core::store::SearchFilter { until: Some(200.0), ..Default::default() };
     assert_eq!(s.search_with("cover dinner market capital", &then, 10).unwrap()[0].id, a);
+}
+
+fn raw(dir: &tempfile::TempDir) -> rusqlite::Connection {
+    rusqlite::Connection::open(dir.path().join("lens.db")).unwrap()
+}
+
+#[test]
+fn the_search_index_keeps_no_second_copy_of_the_text() {
+    let (d, mut s) = temp_store();
+    s.record_snapshot(&input("Renewal with Acme: 40k", "Q1", ""), 1.0).unwrap();
+    let copies: i64 = raw(&d).query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('snapshots_fts_content','edits_fts_content')", [], |r| r.get(0)).unwrap();
+    assert_eq!(copies, 0);
+    assert_eq!(s.search("acme", 10).unwrap().len(), 1);
+}
+
+#[test]
+fn a_database_with_the_old_index_is_rebuilt_once_and_finds_everything_it_did() {
+    let (d, mut s) = temp_store();
+    s.record_snapshot(&input_on("Umowa z firmą Acme", surface("Oferta", Some("https://acme.com/x"), "com.apple.Safari"), ""), 10.0).unwrap();
+    // A screen redrawn many times: every fragment repeats nearly the same lines.
+    let screens: Vec<String> = (0..60).map(|i| format!("build step {i} done\n{}", "the same status line of the tool, long enough to matter\n".repeat(3))).collect();
+    let frags: Vec<&str> = screens.iter().map(String::as_str).collect();
+    s.record_edit(&session("e1", "com.apple.Notes|w|AXTextArea|", "final words", &frags, Outcome::Blurred, 20.0), &surface("Plan", None, "com.apple.Notes"), Some("AXTextArea")).unwrap();
+    s.record_edit(&session("e2", "com.apple.Notes|w|AXTextArea|", "short one", &["we can do 30% off"], Outcome::Blurred, 30.0), &surface("Plan", None, "com.apple.Notes"), Some("AXTextArea")).unwrap();
+    drop(s);
+    let c = raw(&d);
+    c.execute_batch(
+        "DROP TABLE snapshots_fts; DROP TABLE edits_fts;
+         CREATE VIRTUAL TABLE snapshots_fts USING fts5(text, window_title, app_name, url, tokenize='unicode61 remove_diacritics 2');
+         CREATE VIRTUAL TABLE edits_fts USING fts5(after_text, deleted, window_title, app_name, tokenize='unicode61 remove_diacritics 2');
+         INSERT INTO snapshots_fts(rowid, text, window_title, app_name, url) SELECT n.id, n.text, s.window_title, s.app_name, coalesce(s.url,'') FROM snapshots n JOIN surfaces s ON s.id=n.surface_id;
+         INSERT INTO edits_fts(rowid, after_text, deleted, window_title, app_name) SELECT e.id, e.after_text, e.deleted_fragments, s.window_title, s.app_name FROM edits e JOIN surfaces s ON s.id=e.surface_id;").unwrap();
+    c.execute("UPDATE edits SET deleted_fragments=?1 WHERE session_id='e1'", [serde_json::to_string(&screens).unwrap()]).unwrap();
+    drop(c);
+
+    let s = Store::open(&d.path().join("lens.db")).unwrap();
+    let copies: i64 = raw(&d).query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('snapshots_fts_content','edits_fts_content')", [], |r| r.get(0)).unwrap();
+    assert_eq!(copies, 0);
+    for q in ["umowa", "firma acme", "oferta", "final words", "30% off", "step 0", "step 41"] {
+        assert_eq!(s.search(q, 10).unwrap().len(), 1, "{q}");
+    }
+    let edits = s.recent_edits(0.0, 10).unwrap();
+    let long: usize = edits.iter().find(|e| e.after == "final words").unwrap().deleted_fragments.iter().map(String::len).sum();
+    assert!(long < 2500, "repeated lines are kept once: {long} bytes");
+    assert_eq!(edits.iter().find(|e| e.after == "short one").unwrap().deleted_fragments, vec!["we can do 30% off".to_string()]);
+}
+
+#[test]
+fn a_screen_that_outgrows_one_row_keeps_its_older_lines() {
+    let (_d, mut s) = temp_store();
+    // A terminal: all of its text is in the focused field, so every read has the same stable hash.
+    let mut at = 0.0;
+    for part in 0..8 {
+        let value: String = (0..150).map(|i| format!("part {part} line {i} output of a long running command, unique{part}x{i}\n")).collect();
+        s.record_snapshot(&input(&format!("Shell\n{value}"), "zsh", &value), at).unwrap();
+        at += 2.0;
+    }
+    for q in ["unique0x3", "unique4x149", "unique7x10"] {
+        assert_eq!(s.search(q, 10).unwrap().len(), 1, "{q}");
+    }
+}
+
+#[test]
+fn a_hit_snippet_shows_the_matched_words_in_brackets() {
+    let (_d, mut s) = temp_store();
+    s.record_snapshot(&input(&format!("{} Faktury za grudzień {}", "x ".repeat(400), "y ".repeat(400)), "Finanse", ""), 1.0).unwrap();
+    let h = &s.search("faktura", 10).unwrap()[0];
+    assert!(h.snippet.contains("[Faktury]"), "{}", h.snippet);
+    assert!(h.snippet.chars().count() < 200);
+    // A match in the title only still shows the start of the page.
+    assert!(!s.search("finanse", 10).unwrap()[0].snippet.is_empty());
+}
+
+#[test]
+fn messages_typed_in_a_window_do_not_bury_the_page_a_search_names() {
+    let (_d, mut s) = temp_store();
+    let page = surface("Board meeting agenda - Docs", Some("https://docs.example.com/1"), "com.apple.Safari");
+    s.record_snapshot(&input_on(&format!("Agenda for Thursday\n{}", "a paragraph of the long document about plans\n".repeat(80)), page, ""), 10.0).unwrap();
+    for i in 0..12 {
+        let e = session(&format!("m{i}"), &format!("com.anthropic.claudefordesktop|w{i}|AXTextArea|Prompt"), &format!("ok thanks go on {i}"), &[], Outcome::Cleared, 100.0 + i as f64);
+        s.record_edit(&e, &surface("Board meeting", None, "com.anthropic.claudefordesktop"), Some("AXTextArea")).unwrap();
+    }
+    let hits = s.search("board meeting", 20).unwrap();
+    let at = hits.iter().position(|h| h.kind == HitKind::Snapshot).unwrap();
+    assert!(at < 2, "the page is at place {at}");
+    // A message whose own words match still comes first.
+    let said = session("said", "com.apple.Notes|w|AXTextArea|", "the board meeting moved to Friday", &[], Outcome::Cleared, 500.0);
+    s.record_edit(&said, &surface("Anna", None, "com.apple.Notes"), Some("AXTextArea")).unwrap();
+    let typed: Vec<_> = s.search("board meeting", 20).unwrap().into_iter().filter(|h| h.kind == HitKind::Edit).collect();
+    assert_eq!(typed[0].text.as_deref(), Some("the board meeting moved to Friday"));
 }

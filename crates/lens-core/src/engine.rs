@@ -45,6 +45,8 @@ use crate::edits::words;
 
 pub type Logger = Box<dyn FnMut(&str)>;
 
+/// A still screen is polled at most this many times slower.
+const STILL_MAX_STEPS: u32 = 3;
 /// How long to wait for a loading page before storing it anyway, and how often to look again.
 const LOADING_WAIT: f64 = 3.0;
 const LOADING_RETRY: f64 = 0.4;
@@ -67,6 +69,8 @@ pub struct Engine<R: Reader> {
     notice_at: HashMap<String, f64>,
     debouncer: Debouncer,
     last_capture_at: f64,
+    /// Polls in a row that found the same screen.
+    still_polls: u32,
     last_bundle: Option<String>,
     current: Option<Current>,
     paused_reason: Option<&'static str>,
@@ -103,6 +107,7 @@ impl<R: Reader> Engine<R> {
             settings: config.capture,
             debouncer: Debouncer::new(),
             last_capture_at: f64::NEG_INFINITY,
+            still_polls: 0,
             last_bundle: None,
             current: None,
             paused_reason: None,
@@ -179,12 +184,24 @@ impl<R: Reader> Engine<R> {
     pub fn tick(&mut self, now: f64) {
         if let Some((trigger, at)) = self.debouncer.take_due(now) {
             self.capture(trigger, at, now);
-        } else if self.debouncer.deadline().is_none() && now - self.last_capture_at >= self.settings.poll_interval - 1e-9 {
+        } else if self.debouncer.deadline().is_none() && now - self.last_capture_at >= self.poll_wait(now) - 1e-9 {
             self.poll_field(now);
             self.capture(Trigger::Poll, now, now);
         }
         self.edits.expire_idle(now);
         self.drain_edits();
+    }
+
+    /// Seconds between polls. Reading a window costs the app in front as much as Lens, so a screen
+    /// that came back unchanged, with nobody touching anything since, is read up to
+    /// STILL_MAX_STEPS times less often. Any input, event or change returns to the normal pace.
+    fn poll_wait(&self, now: f64) -> f64 {
+        let base = self.settings.poll_interval;
+        if self.still_polls == 0 || now - self.last_capture_at < base || self.reader.idle_seconds() < now - self.last_capture_at {
+            return base;
+        }
+        // Never near the gap after which viewing counts as interrupted.
+        (base * f64::from(1 + self.still_polls.min(STILL_MAX_STEPS - 1))).min(self.settings.continuity_gap / 2.0).max(base)
     }
 
     /// Absolute time of the next scheduled work.
@@ -265,6 +282,7 @@ impl<R: Reader> Engine<R> {
 
     fn capture(&mut self, trigger: Trigger, trigger_at: f64, now: f64) {
         self.last_capture_at = now;
+        let still_before = std::mem::take(&mut self.still_polls);
         if self.is_user_paused() {
             self.last_bundle = None;
             return self.pause("paused by user", trigger_at, trigger_at, None);
@@ -411,6 +429,9 @@ impl<R: Reader> Engine<R> {
             ));
         } else {
             self.count(if r.text_changed { "snapshot text updated" } else { "snapshot seen again" });
+            if trigger == Trigger::Poll && !r.text_changed {
+                self.still_polls = still_before.saturating_add(1);
+            }
         }
         // Fallback for apps that send no focus notifications.
         if let Some(f) = read.focused.as_ref()
@@ -467,7 +488,7 @@ impl<R: Reader> Engine<R> {
     /// The focused text field of the frontmost app, if typing there may be recorded.
     fn allowed_field(&mut self, pid: Option<i32>) -> Option<(AppInfo, i64, SurfaceInfo, FocusInfo, String)> {
         let app = self.reader.frontmost()?;
-        if pid.is_some_and(|p| p != app.pid) {
+        if pid.is_some_and(|p| p != app.pid) || crate::privacy::is_terminal(&app.bundle_id) {
             return None;
         }
         let (surface_id, surface) = self.surface_by_pid.get(&app.pid)?.clone();

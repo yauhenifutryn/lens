@@ -271,6 +271,33 @@ pub fn passage(text: &str, query: &str, max: usize) -> Option<String> {
     Some(format!("{}{}{}", if a > 0 { "…" } else { "" }, body, if b < chars.len() { "…" } else { "" }))
 }
 
+/// The passage for `query` with its words in [brackets], or the start of the text when none occurs
+/// (the match was in the title or address).
+pub fn snippet(text: &str, query: &str, max: usize) -> String {
+    let Some(p) = passage(text, query, max) else {
+        let flat: Vec<&str> = text.split_whitespace().take(max / 4).collect();
+        return flat.join(" ").chars().take(max).collect();
+    };
+    let stems = query_stems(query);
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in p.chars().chain(std::iter::once(' ')) {
+        if c.is_alphanumeric() {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() {
+            let w = fold(&word);
+            let hit = stems.iter().any(|(s, prefix)| if *prefix { w.starts_with(s.as_str()) } else { w == *s });
+            out.push_str(&if hit { format!("[{word}]") } else { std::mem::take(&mut word) });
+            word.clear();
+        }
+        out.push(c);
+    }
+    out.pop();
+    out
+}
+
 /// The lines of `text` that contain `query` as a phrase or, when the phrase is not there, any of its
 /// words (any case; words of 3+ letters, common words left out), each with `context` lines either
 /// side; separate windows are joined by "…". None when nothing occurs.

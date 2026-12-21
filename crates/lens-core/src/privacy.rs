@@ -37,6 +37,15 @@ pub const CHROMIUM: &[&str] = &[
     "com.brave.Browser", "com.microsoft.edgemac", "com.vivaldi.Vivaldi", "com.operasoftware.Opera",
 ];
 
+/// Terminals whose one text area is the whole screen: its value changes with every line of output,
+/// so it is window text, never typing.
+const TERMINALS: &[&str] = &["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
+    "org.alacritty", "com.github.wez.wezterm"];
+
+pub fn is_terminal(bundle_id: &str) -> bool {
+    TERMINALS.contains(&bundle_id)
+}
+
 pub fn is_browser(bundle_id: &str) -> bool {
     BROWSERS.contains(&bundle_id)
 }

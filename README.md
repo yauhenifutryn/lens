@@ -33,7 +33,7 @@ I've been using Goldfish, which does this really well. But I wanted my own: some
 
 | Tool | What it gets |
 |---|---|
-| `current_context` | What's in front of you now, plus the last few minutes. |
+| `current_context` | What's in front of you now, the windows just before it, and what you're typing. Small enough to ask on every request. |
 | `recent_activity` | Every page or window, newest first: how long you looked, how often you came back, which field you were in, the newest text. |
 | `day_summary` | A written summary of a day, with each hour's bullets and top windows. One hour in detail (every window, what you typed and sent, and what you read just before each send), or a whole week. |
 | `attention` | Where your time and focus went: per app and site, longest focus, app switches, messages sent. |

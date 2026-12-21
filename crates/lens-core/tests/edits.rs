@@ -226,3 +226,23 @@ fn a_pasted_block_is_kept_apart_from_typing() {
     let s = t.change("g", "ok", 1.0).unwrap();
     assert_eq!(s.pasted, "", "short typing is not a paste");
 }
+
+#[test]
+fn a_field_redrawn_many_times_keeps_each_deleted_line_once() {
+    let mut t = EditTracker::new(30.0);
+    let screen = |i: usize| format!("header of the tool that never changes at all {i}\n{}result {i}", "a steady line of output that repeats on each redraw\n".repeat(4));
+    t.focus("f", &screen(0), 0.0);
+    let mut last = None;
+    for i in 1..200 {
+        last = t.change("f", &screen(i).chars().rev().collect::<String>(), i as f64 * 0.1);
+        last = t.change("f", &screen(i), i as f64 * 0.1 + 0.05).or(last);
+    }
+    let kept: usize = last.unwrap().deleted_fragments.iter().map(String::len).sum();
+    assert!(kept <= 25_000, "{kept}");
+}
+
+#[test]
+fn short_deletions_are_kept_exactly() {
+    let f: Vec<String> = ["30% off", "30% off", "maybe"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(lens_core::edits::compact_fragments(&f), f);
+}

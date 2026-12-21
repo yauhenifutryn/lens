@@ -5,7 +5,8 @@
 //! - `edits`: typing sessions (before, after, typed-then-deleted).
 //! - `events`: append-only log of what happened, in order (app switch, surface enter with dwell,
 //!   text focus, typing start/end, new snapshot, paused).
-//! - `snapshots_fts`, `edits_fts`: FTS5 indexes whose rowid equals the source row id.
+//! - `snapshots_fts`, `edits_fts`: FTS5 indexes whose rowid equals the source row id. They hold no
+//!   copy of the text (contentless), so `snippet()` and column reads do not work on them.
 
 use crate::edits::EditSession;
 use crate::normalize::surface_key;
@@ -282,11 +283,29 @@ fn same_page(a: &SearchHit, b: &SearchHit) -> bool {
     a.surface_id == b.surface_id || (a.app_name == b.app_name && a.window_title == b.window_title && a.url == b.url)
 }
 
+/// Merges page hits and typing hits by their place among their own kind: first page, first typed
+/// text, second page, and so on.
+fn by_place(mut hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+    let (mut pages, mut typed) = (0, 0);
+    let mut placed: Vec<(usize, SearchHit)> = hits.into_iter().map(|h| {
+        let n = if h.kind == HitKind::Snapshot { &mut pages } else { &mut typed };
+        *n += 1;
+        (*n, h)
+    }).collect();
+    // Stable: at the same place the better score stays first.
+    placed.sort_by_key(|(n, _)| *n);
+    placed.into_iter().map(|(_, h)| h).collect()
+}
+
 /// Whether `url` is on `domain` or one of its subdomains.
 pub fn on_domain(url: Option<&str>, domain: &str) -> bool {
     let d = domain.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").trim_end_matches('/').to_lowercase();
     url.and_then(crate::visits::domain).is_some_and(|h| { let h = h.to_lowercase(); h == d || h.ends_with(&format!(".{d}")) })
 }
+
+/// Largest text one snapshot row grows to while its page keeps changing.
+const MERGED_MAX: usize = 60_000;
 
 pub struct Store {
     conn: Connection,
@@ -334,8 +353,10 @@ CREATE TABLE IF NOT EXISTS snapshots(
     UNIQUE(surface_id, stable_hash)
 );
 CREATE INDEX IF NOT EXISTS snapshots_last_seen ON snapshots(last_seen_at);
+-- Everything a search needs about a hit without reading past its long text.
+CREATE INDEX IF NOT EXISTS snapshots_times ON snapshots(id, surface_id, first_seen_at, last_seen_at, duration_s);
 CREATE VIRTUAL TABLE IF NOT EXISTS snapshots_fts USING fts5(
-    text, window_title, app_name, url, tokenize='unicode61 remove_diacritics 2');
+    text, window_title, app_name, url, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE IF NOT EXISTS edits(
     id INTEGER PRIMARY KEY,
     session_id TEXT NOT NULL UNIQUE,
@@ -354,7 +375,7 @@ CREATE TABLE IF NOT EXISTS edits(
 );
 CREATE INDEX IF NOT EXISTS edits_updated ON edits(updated_at);
 CREATE VIRTUAL TABLE IF NOT EXISTS edits_fts USING fts5(
-    after_text, deleted, window_title, app_name, tokenize='unicode61 remove_diacritics 2');
+    after_text, deleted, window_title, app_name, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE IF NOT EXISTS events(
     id INTEGER PRIMARY KEY,
     at REAL NOT NULL,
@@ -444,8 +465,42 @@ impl Store {
             conn.execute_batch("ALTER TABLE edits ADD COLUMN pasted TEXT NOT NULL DEFAULT ''")?;
         }
         let store = Store { conn, tracker: SightingTracker::new(10.0), last_surface: None };
+        store.rebuild_old_index()?;
         store.repair_newline_sends()?;
         Ok(store)
+    }
+
+    /// Databases from before 2026-12-22 kept a second copy of all text inside the search index, and
+    /// every screen a terminal ever showed as deleted text. Both go, once; then the file shrinks.
+    fn rebuild_old_index(&self) -> Result<()> {
+        let sql: String = self.conn.query_row("SELECT sql FROM sqlite_master WHERE name='snapshots_fts'", [], |r| r.get(0))?;
+        if sql.contains("contentless_delete") {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch("DROP TABLE snapshots_fts; DROP TABLE edits_fts;")?;
+        tx.execute_batch(SCHEMA.split("PRAGMA foreign_keys=ON;").nth(1).unwrap_or_default())?;
+        tx.execute_batch(
+            "INSERT INTO snapshots_fts(rowid, text, window_title, app_name, url)
+               SELECT n.id, n.text, s.window_title, s.app_name, coalesce(s.url, '') FROM snapshots n JOIN surfaces s ON s.id=n.surface_id;")?;
+        let mut st = tx.prepare("SELECT e.id, e.after_text, e.deleted_fragments, s.window_title, s.app_name FROM edits e JOIN surfaces s ON s.id=e.surface_id")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let (id, after, stored, title, app): (i64, String, String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            let frags: Vec<String> = serde_json::from_str(&stored).unwrap_or_default();
+            let kept = crate::edits::compact_fragments(&frags);
+            if kept != frags {
+                tx.execute("UPDATE edits SET deleted_fragments=?2 WHERE id=?1", params![id, serde_json::to_string(&kept).unwrap_or_else(|_| "[]".into())])?;
+            }
+            tx.execute("INSERT INTO edits_fts(rowid, after_text, deleted, window_title, app_name) VALUES(?1,?2,?3,?4,?5)",
+                       params![id, after, kept.join("\n"), title, app])?;
+        }
+        drop(rows);
+        drop(st);
+        tx.commit()?;
+        // Best effort: another reader may hold the file; the freed pages are reused either way.
+        let _ = self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
     }
 
     /// One-time repair (2026-12-15): Claude and ChatGPT for Mac read an empty composer as "\n", and the
@@ -876,6 +931,15 @@ impl Store {
             )
             .optional()?;
         let key = format!("{surface_id}:{}", c.stable_hash);
+        // A focused field that is the whole window (a terminal) keeps one stable hash for good. When
+        // its row is full, that row is closed under its own hash and the screen starts a new one.
+        let existing = match existing {
+            Some((id, .., text)) if c.text.chars().count() <= MERGED_MAX / 2 && Self::merged_text(&text, &c.text).is_none() => {
+                tx.execute("UPDATE snapshots SET stable_hash=stable_hash || '#' || id WHERE id=?1", [id])?;
+                None
+            }
+            e => e,
+        };
         let result = if let Some((id, first, last, dur, n, text)) = existing {
             let prior = SightingStats { first_seen: first, last_seen: last, duration: dur, sightings: n };
             let stats = self.tracker.observe(&key, Some(prior), now);
@@ -939,11 +1003,10 @@ impl Store {
     /// messages scrolled off the top). Bare numbers, clock times and "N minutes ago" are not kept.
     /// None when the result would grow past MERGED_MAX: then the old version stays its own row.
     fn merged_text(old: &str, new: &str) -> Option<String> {
-        const MERGED_MAX: usize = 60_000;
         let now: std::collections::HashSet<&str> = new.lines().map(str::trim).collect();
         let mut seen = std::collections::HashSet::new();
         // A line that is the start of a current one, or the reverse, was being typed or edited.
-        let edited = |l: &str| now.iter().any(|n| n.len() >= 3 && (n.starts_with(l) || l.starts_with(n)));
+        let edited = |l: &str| now.iter().any(|n| n.chars().count() >= 3 && (n.starts_with(l) || l.starts_with(n)));
         let kept: Vec<&str> = old.lines().map(str::trim).filter(|l| {
             !now.contains(l) && l.split_whitespace().count() >= 2 && !crate::normalize::is_volatile_line(l)
                 && !edited(l) && seen.insert(*l)
@@ -1348,7 +1411,7 @@ impl Store {
     }
 
     /// Hits for any of `terms` (snapshots and typing) last seen since `since`, best first, with
-    /// longer snippets than `search`: the context the fill looks up for the people and topics in front.
+    /// without snippets: the context the fill looks up for the people and topics in front.
     pub fn search_any(&self, terms: &[String], since: f64, limit: i64) -> Result<Vec<SearchHit>> {
         let q: Vec<String> = terms
             .iter()
@@ -1367,14 +1430,14 @@ impl Store {
         };
         let mut st = self.conn.prepare(
             "SELECT n.id, s.app_name, s.window_title, s.url, n.last_seen_at,
-               snippet(snapshots_fts, 0, '[', ']', '…', 40), bm25(snapshots_fts, 1.0, 2.0, 1.0, 1.0) AS rank, n.surface_id
-             FROM snapshots_fts JOIN snapshots n ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
+               '', bm25(snapshots_fts, 1.0, 2.0, 1.0, 1.0) AS rank, n.surface_id
+             FROM snapshots_fts JOIN snapshots n INDEXED BY snapshots_times ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
              WHERE snapshots_fts MATCH ?1 AND n.last_seen_at >= ?2 ORDER BY rank LIMIT ?3",
         )?;
         let mut hits: Vec<SearchHit> = st.query_map(params![q, since, limit], hit(HitKind::Snapshot))?.collect::<Result<_>>()?;
         let mut st = self.conn.prepare(
             "SELECT e.id, s.app_name, s.window_title, s.url, e.updated_at,
-               snippet(edits_fts, 0, '[', ']', '…', 40), bm25(edits_fts) AS rank, e.surface_id
+               '', bm25(edits_fts) AS rank, e.surface_id
              FROM edits_fts JOIN edits e ON e.id=edits_fts.rowid JOIN surfaces s ON s.id=e.surface_id
              WHERE edits_fts MATCH ?1 AND e.updated_at >= ?2 ORDER BY rank LIMIT ?3",
         )?;
@@ -1481,6 +1544,17 @@ impl Store {
             out.sort_by(|a, b| b.last_seen.total_cmp(&a.last_seen));
         }
         out.truncate(limit);
+        for h in &mut out {
+            h.snippet = match h.kind {
+                HitKind::Snapshot => crate::visits::snippet(&self.snapshot(h.id)?.map(|x| x.text).unwrap_or_default(), query, 160),
+                HitKind::Edit => {
+                    let deleted = self.edit(h.id)?.map(|e| e.deleted_fragments.join("\n")).unwrap_or_default();
+                    let after = h.text.clone().unwrap_or_default();
+                    let from = if crate::visits::passage(&after, query, 160).is_none() && crate::visits::passage(&deleted, query, 160).is_some() { deleted } else { after };
+                    crate::visits::snippet(&from, query, 160)
+                }
+            };
+        }
         Ok(out)
     }
 
@@ -1515,10 +1589,10 @@ impl Store {
         // bm25 (lower is better) nudged by how long the page was in view: read pages over glimpses.
         let mut st = self.conn.prepare(&format!(
             "SELECT n.id, s.app_name, s.window_title, s.url, n.last_seen_at,
-               snippet(snapshots_fts, -1, '[', ']', '…', 14),
+               '',
                bm25(snapshots_fts, 1.0, 2.0, 1.0, 1.0) * (1.0 + 0.2 * n.duration_s / (n.duration_s + 60.0)) AS rank,
                NULL, NULL, n.first_seen_at, n.surface_id
-             FROM snapshots_fts JOIN snapshots n ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
+             FROM snapshots_fts JOIN snapshots n INDEXED BY snapshots_times ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
              WHERE snapshots_fts MATCH ?1 AND (?3 IS NULL OR lower(s.app_name)=lower(?3))
                AND n.last_seen_at >= ?4 AND n.first_seen_at <= ?5
              ORDER BY {order} LIMIT ?2"))?;
@@ -1526,7 +1600,7 @@ impl Store {
         let order = if f.newest_first { "e.updated_at DESC" } else { "rank" };
         let mut st = self.conn.prepare(&format!(
             "SELECT e.id, s.app_name, s.window_title, s.url, e.updated_at,
-               snippet(edits_fts, -1, '[', ']', '…', 14), bm25(edits_fts) AS rank, e.after_text, e.outcome, e.started_at, e.surface_id
+               '', bm25(edits_fts, 1.0, 0.5, 0.2, 0.2) AS rank, e.after_text, e.outcome, e.started_at, e.surface_id
              FROM edits_fts JOIN edits e ON e.id=edits_fts.rowid JOIN surfaces s ON s.id=e.surface_id
              WHERE edits_fts MATCH ?1 AND (?3 IS NULL OR lower(s.app_name)=lower(?3))
                AND e.updated_at >= ?4 AND e.started_at <= ?5
@@ -1578,12 +1652,12 @@ impl Store {
         }
         let mut span = self.conn.prepare(
             "SELECT count(*), min(n.first_seen_at), max(n.last_seen_at)
-             FROM snapshots_fts JOIN snapshots n ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
+             FROM snapshots_fts JOIN snapshots n INDEXED BY snapshots_times ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
              WHERE snapshots_fts MATCH ?1 AND (n.surface_id=?2 OR (s.app_name=?5 AND s.window_title=?6 AND s.url IS ?7))
                AND n.last_seen_at >= ?3 AND n.first_seen_at <= ?4",
         )?;
         let mut latest_match = self.conn.prepare(
-            "SELECT n.id FROM snapshots_fts JOIN snapshots n ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
+            "SELECT n.id FROM snapshots_fts JOIN snapshots n INDEXED BY snapshots_times ON n.id=snapshots_fts.rowid JOIN surfaces s ON s.id=n.surface_id
              WHERE snapshots_fts MATCH ?1 AND (n.surface_id=?2 OR (s.app_name=?5 AND s.window_title=?6 AND s.url IS ?7))
                AND n.last_seen_at >= ?3 AND n.first_seen_at <= ?4
              ORDER BY n.last_seen_at DESC LIMIT 1",
@@ -1611,8 +1685,9 @@ impl Store {
         if f.newest_first {
             hits.sort_by(|a, b| b.last_seen.total_cmp(&a.last_seen));
         } else {
-            // bm25 from the two indexes is on the same scale, close enough to interleave.
-            hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+            // Scores from the two indexes do not compare: a typed line of ten words outscores any page.
+            // So the lists are merged by place, the better page and the better typed text side by side.
+            hits = by_place(hits);
         }
         Ok(hits)
     }
