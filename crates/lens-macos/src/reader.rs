@@ -6,7 +6,7 @@ use lens_core::privacy::{is_browser, EDITABLE_ROLES};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -122,6 +122,8 @@ fn s(v: &Option<CFRetained<CFType>>) -> Option<String> {
 pub struct MacReader {
     pub(crate) names: Names,
     apps: RefCell<HashMap<i32, (String, String)>>,
+    /// The app holding focus without being the active one (a floating panel), and since when.
+    panel: Cell<Option<(i32, Instant)>>,
 }
 
 impl Default for MacReader {
@@ -134,7 +136,7 @@ impl MacReader {
     pub fn new() -> Self {
         let sys = unsafe { AXUIElement::new_system_wide() };
         unsafe { sys.set_messaging_timeout(0.5) };
-        MacReader { names: Names::new(), apps: RefCell::new(HashMap::new()) }
+        MacReader { names: Names::new(), apps: RefCell::new(HashMap::new()), panel: Cell::new(None) }
     }
 
     pub(crate) fn app_element(&self, pid: i32) -> CFRetained<AXUIElement> {
@@ -383,7 +385,14 @@ impl Reader for MacReader {
         let active = NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| a.processIdentifier());
         // A helper with no window (an updater, the unlock agent that lingers after Touch ID) can hold
         // accessibility focus while the user works in another app: then capture the app macOS has active.
-        let pid = choose_front(ax_pid, active, |p| self.focused_window(&self.app_element(p)).is_some())?;
+        let held = match (ax_pid, self.panel.get()) {
+            (Some(a), _) if Some(a) == active => { self.panel.set(None); 0.0 }
+            (Some(a), Some((p, since))) if a == p => since.elapsed().as_secs_f64(),
+            (Some(a), _) => { self.panel.set(Some((a, Instant::now()))); 0.0 }
+            (None, _) => 0.0,
+        };
+        let pid = choose_front(ax_pid, active, |p| self.focused_window(&self.app_element(p)).is_some(),
+            |p| self.app_names(p).is_some_and(|(bundle, _)| panel_is_quiet(&bundle, held, key_idle_seconds())))?;
         let (bundle_id, name) = self.app_names(pid)?;
         Some(AppInfo { pid, bundle_id, name })
     }
@@ -426,11 +435,28 @@ impl Reader for MacReader {
     }
 }
 
+/// Seconds since a key was last pressed in any app.
+fn key_idle_seconds() -> f64 {
+    // kCGEventKeyDown = 10
+    unsafe { CGEventSourceSecondsSinceLastEventType(0, 10) }
+}
+
+/// How long a floating panel may hold focus with no key pressed before the active app counts again.
+/// As long as the typing gap that ends an edit, so a pause while typing in a panel splits nothing.
+pub(crate) const PANEL_QUIET_S: f64 = 30.0;
+
+/// Whether a panel that holds focus is only sitting there (a recorder during a call) rather than
+/// being typed in. Apple's own (the lock screen, password prompts, Spotlight) always count as in use.
+pub(crate) fn panel_is_quiet(bundle_id: &str, held_s: f64, key_idle_s: f64) -> bool {
+    !bundle_id.starts_with("com.apple.") && held_s > PANEL_QUIET_S && key_idle_s > PANEL_QUIET_S
+}
+
 /// Which app to capture: the one with accessibility focus when it is the app macOS has active or
-/// it shows a window (an overlay panel, the lock screen); otherwise the active app.
-pub(crate) fn choose_front(ax_pid: Option<i32>, active_pid: Option<i32>, has_window: impl FnOnce(i32) -> bool) -> Option<i32> {
+/// it shows a window that is in use (an overlay panel, the lock screen); otherwise the active app.
+pub(crate) fn choose_front(ax_pid: Option<i32>, active_pid: Option<i32>, has_window: impl FnOnce(i32) -> bool,
+                           quiet: impl FnOnce(i32) -> bool) -> Option<i32> {
     match (ax_pid, active_pid) {
-        (Some(a), Some(f)) if a != f && !has_window(a) => Some(f),
+        (Some(a), Some(f)) if a != f && (!has_window(a) || quiet(a)) => Some(f),
         (Some(a), _) => Some(a),
         (None, f) => f,
     }
@@ -438,14 +464,24 @@ pub(crate) fn choose_front(ax_pid: Option<i32>, active_pid: Option<i32>, has_win
 
 #[cfg(test)]
 mod tests {
-    use super::choose_front;
+    use super::{PANEL_QUIET_S, choose_front, panel_is_quiet};
 
     #[test]
     fn a_windowless_helper_holding_focus_does_not_hide_the_app_in_front() {
-        assert_eq!(choose_front(Some(63570), Some(4242), |_| false), Some(4242), "updater or unlock agent with no window");
-        assert_eq!(choose_front(Some(100), Some(4242), |_| true), Some(100), "an overlay panel or the lock screen keeps focus");
-        assert_eq!(choose_front(Some(4242), Some(4242), |_| panic!("no window check when they agree")), Some(4242));
-        assert_eq!(choose_front(None, Some(4242), |_| false), Some(4242));
-        assert_eq!(choose_front(Some(63570), None, |_| false), Some(63570));
+        assert_eq!(choose_front(Some(63570), Some(4242), |_| false, |_| false), Some(4242), "updater or unlock agent with no window");
+        assert_eq!(choose_front(Some(100), Some(4242), |_| true, |_| false), Some(100), "a panel in use, or the lock screen, keeps focus");
+        assert_eq!(choose_front(Some(4242), Some(4242), |_| panic!("no window check when they agree"), |_| panic!()), Some(4242));
+        assert_eq!(choose_front(None, Some(4242), |_| false, |_| false), Some(4242));
+        assert_eq!(choose_front(Some(63570), None, |_| false, |_| false), Some(63570));
+    }
+
+    #[test]
+    fn a_floating_panel_left_with_focus_does_not_hide_the_app_in_front() {
+        assert_eq!(choose_front(Some(100), Some(4242), |_| true, |_| true), Some(4242), "a recorder panel during a call");
+        let q = PANEL_QUIET_S;
+        assert!(panel_is_quiet("com.electron.wispr-flow", q + 1.0, q + 1.0));
+        assert!(!panel_is_quiet("com.electron.wispr-flow", 2.0, 600.0), "it just took focus: read it once");
+        assert!(!panel_is_quiet("com.electron.wispr-flow", 600.0, 2.0), "someone is typing in it");
+        assert!(!panel_is_quiet("com.apple.loginwindow", 600.0, 600.0), "the lock screen always counts");
     }
 }
