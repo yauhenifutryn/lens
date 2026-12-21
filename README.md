@@ -25,7 +25,7 @@ I've been using Goldfish, which does this really well. But I wanted my own: some
 ## How it works
 
 1. **Read.** Lens listens for accessibility events (window changes, focus, edits) and reads the window. Pages that are still loading are skipped and read again once they settle. A chat that keeps growing updates one record instead of piling up copies.
-2. **Filter.** Password fields, one-time code, PIN and card fields, private browser windows, password managers, system prompts and sign-in pages are never read. API keys, tokens, private keys and card numbers are blanked out before anything is saved.
+2. **Filter.** Password, one-time code, PIN, card and username fields, private browser windows, password managers, system prompts and the Google, Microsoft and Apple sign-in pages are never read. API keys, tokens, private keys, card numbers, one-time codes and Polish national ID numbers (PESEL) are blanked out before anything is saved. Other sites, your bank included, are stored unless you add them to `denyDomains`.
 3. **Store.** SQLite with full-text search, in a folder only your user can open. Menu and button labels that repeat across an app's windows are learned per app and left out of what agents get, so they get the content, not the UI.
 4. **Serve.** An MCP server on your Mac, behind a token. Turn on the tunnel and a hosted agent can add Lens by URL.
 
