@@ -78,3 +78,31 @@ fn does_not_double_count_already_redacted_values() {
     let (out, n) = Redactor::new().redact_url("https://x.com/?token=abcdefghijk");
     assert_eq!(n, 1, "{out}");
 }
+
+#[test]
+fn redacts_one_time_codes_named_as_such() {
+    let r = Redactor::new();
+    for (text, code) in [
+        ("Kod SMS z 21.12.2026, godzina 14:37:05\n48213377\nPotwierdź", "48213377"),
+        ("Your verification code: 482133", "482133"),
+        ("Your sign-in code, 18:02, 482133", "482133"),
+        ("Security code is 482 133.", "482 133"),
+        ("482133 is your Example verification code", "482133"),
+    ] {
+        let (out, n) = r.redact(text);
+        assert!(!out.contains(code) && n == 1, "{text} -> {out}");
+    }
+    for text in ["Passcode: 4821 for the Zoom call", "verification code sent on 21.12.2026", "the security code review of 2026", "order 482133 shipped", "Kod SMS nie dotarł?\nWyślij nowy"] {
+        assert_eq!(r.redact(text).0, text);
+    }
+}
+
+#[test]
+fn redacts_valid_national_id_numbers_only() {
+    let r = Redactor::new();
+    // 44051401359 is the published example of a valid PESEL.
+    assert!(!r.redact("PESEL\n44051401359\nName").0.contains("44051401359"));
+    for text in ["ref 44051401358", "ref 44991401359", "phone 48600123456"] {
+        assert_eq!(r.redact(text).0, text);
+    }
+}

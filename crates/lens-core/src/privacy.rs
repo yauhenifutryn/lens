@@ -157,7 +157,7 @@ impl PrivacyFilter {
     }
 
     /// Only plain text inputs are tracked for edits; password fields never are, nor fields whose
-    /// name says they take a one-time code, PIN or card number.
+    /// name says they take a one-time code, PIN, card number or sign-in name.
     pub fn allows_field(&self, role: &str, subrole: Option<&str>, name: Option<&str>) -> bool {
         if role == "AXSecureTextField" || subrole == Some("AXSecureTextField") || name.is_some_and(is_secret_field_name) {
             return false;
@@ -171,6 +171,8 @@ const SECRET_FIELD_WORDS: &[&str] = &[
     "one-time", "one time", "otp", "verification code", "security code", "confirmation code", "auth code",
     "authentication code", "sms code", "2fa", "passcode", "pin code", "cvv", "cvc", "card number", "credit card",
     "kod sms", "kod weryfikacyjny", "kod autoryzacyjny", "kod jednorazowy", "kod potwierdzający", "numer karty", "hasło",
+    // Sign-in names: never a message, and half of a login.
+    "username", "user name", "nazwa użytkownika",
 ];
 
 pub fn is_secret_field_name(name: &str) -> bool {

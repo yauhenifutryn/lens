@@ -101,7 +101,7 @@ fn config_json_with_missing_keys_keeps_defaults() {
 #[test]
 fn one_time_code_pin_and_card_fields_are_never_tracked() {
     let f = PrivacyFilter::new(PrivacyConfig::default());
-    for name in ["Kod SMS z 15.12.2026", "Enter verification code", "One-time code", "PIN", "Card number", "CVC"] {
+    for name in ["Kod SMS z 15.12.2026", "Enter verification code", "One-time code", "PIN", "Card number", "CVC", "Username", "Nazwa użytkownika lub adres e-mail"] {
         assert!(!f.allows_field("AXTextField", None, Some(name)), "{name}");
     }
     for name in ["Message to Pinecone team", "Search", "Subject", "Ask anything"] {

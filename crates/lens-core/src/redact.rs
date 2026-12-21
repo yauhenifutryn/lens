@@ -31,6 +31,10 @@ const SENSITIVE_PARAMS: &[&str] = &[
     "otp", "x-amz-signature", "x-amz-credential", "jwt",
 ];
 
+/// Names of one-time codes (English and Polish). Not "passcode": that is a meeting's, wanted later.
+const CODE_WORDS: &str = "verification code|security code|confirmation code|authentication code|sign-in code|login code|\
+    one-time code|one-time password|sms code|2fa code|kod sms|kod weryfikacyjny|kod autoryzacyjny|kod jednorazowy|kod logowania";
+
 impl Redactor {
     pub fn new() -> Self {
         let rx = |p: &str| Regex::new(p).expect("redaction pattern compiles");
@@ -55,6 +59,22 @@ impl Redactor {
                 value_group: Some(4),
             },
             Rule { kind: "card", regex: rx(r"\b(?:\d[ \-]?){12,18}\d\b"), keep_groups: &[], validate: Some(luhn_valid), value_group: None },
+            // "Kod SMS z 21.12.2026, godzina 14:37:05\n12345678", "Your verification code: 123 456".
+            Rule {
+                kind: "code",
+                regex: rx(&format!(r"(?i)\b((?:{CODE_WORDS})\b(?:\d{{1,2}}[:.]\d{{1,2}}(?:[:.]\d{{2,4}})?|[^\n\d]){{0,40}}\n?)(\d{{3}}[ -]\d{{3}}|\d{{4,8}})\b")),
+                keep_groups: &[1],
+                validate: Some(not_a_year),
+                value_group: Some(2),
+            },
+            Rule {
+                kind: "code",
+                regex: rx(&format!(r"(?i)\b(?:G-)?(?:\d{{3}}[ -]\d{{3}}|\d{{4,8}})\b( (?:is|to) [^\n\d]{{0,40}}?(?:{CODE_WORDS})\b)")),
+                keep_groups: &[1],
+                validate: None,
+                value_group: None,
+            },
+            Rule { kind: "national_id", regex: rx(r"\b\d{11}\b"), keep_groups: &[], validate: Some(pesel_valid), value_group: None },
         ];
         Redactor { rules }
     }
@@ -120,6 +140,23 @@ impl Redactor {
         let (text, n) = self.redact(&result);
         (text, count + n)
     }
+}
+
+/// The number a match ends with is not a year ("verification code sent on 21.12.2026").
+fn not_a_year(s: &str) -> bool {
+    let tail = s.rsplit(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+    tail.len() != 4 || !(tail.starts_with("19") || tail.starts_with("20"))
+}
+
+/// A Polish national ID (PESEL): a real birth date in front and a correct check digit.
+pub fn pesel_valid(s: &str) -> bool {
+    let d: Vec<u32> = s.chars().filter_map(|c| c.to_digit(10)).collect();
+    if d.len() != 11 {
+        return false;
+    }
+    let (month, day) = ((d[2] * 10 + d[3]) % 20, d[4] * 10 + d[5]);
+    let sum: u32 = d.iter().zip([1, 3, 7, 9, 1, 3, 7, 9, 1, 3]).map(|(a, w)| a * w).sum();
+    (1..=12).contains(&month) && (1..=31).contains(&day) && (10 - sum % 10) % 10 == d[10]
 }
 
 pub fn luhn_valid(s: &str) -> bool {
