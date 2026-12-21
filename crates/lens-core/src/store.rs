@@ -717,21 +717,29 @@ impl Store {
         Ok(())
     }
 
-    /// One-time repair (2026-12-19): sends that a later one replaces (see supersede_sends), applied
-    /// to the rows stored before the rule, oldest first.
+    /// One-time repair (2026-12-19, again 2026-12-22 for moved drafts and form fields): sends that a
+    /// later one replaces (see supersede_sends) and form fields that emptied, applied to the rows
+    /// stored before those rules, oldest first.
     fn repair_split_sends(&self) -> Result<()> {
-        const KEY: &str = "repair_split_sends_v1";
+        const KEY: &str = "repair_split_sends_v2";
         let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
         if done.is_some() {
             return Ok(());
         }
-        let mut st = self.conn.prepare("SELECT id, field_key, before_text, after_text, updated_at FROM edits WHERE outcome='cleared' ORDER BY updated_at")?;
-        let rows: Vec<(i64, String, String, String, f64)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_>>()?;
+        type Row = (i64, String, String, String, f64, Option<String>);
+        let mut st = self.conn.prepare("SELECT id, field_key, before_text, after_text, updated_at, field_role FROM edits WHERE outcome='cleared' ORDER BY updated_at")?;
+        let rows: Vec<Row> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<_>>()?;
         drop(st);
         let tx = self.conn.unchecked_transaction()?;
         let mut n = 0;
-        for (id, key, before, after, at) in rows {
-            if !crate::edits::is_search_field(&key) {
+        for (id, key, before, after, at, role) in rows {
+            if crate::edits::is_search_field(&key) {
+                continue;
+            }
+            if !crate::edits::is_message_field(role.as_deref(), key.rsplit('|').next()) {
+                self.mark_unsent(id)?;
+                n += 1;
+            } else {
                 n += self.supersede_sends(&key, &before, &after, at, id)?;
             }
         }
@@ -1377,11 +1385,13 @@ impl Store {
         Ok(hits)
     }
 
-    /// Sends this one replaces, so that one message counts once. Two cases:
+    /// Sends this one replaces, so that one message counts once. Three cases:
     /// - the box emptied for a moment while typing (Slack): an earlier send from the same field in
     ///   the last 15 s whose words this one starts with;
     /// - an edit of a sent message (a field named like "Edit message"): an earlier send of the same
-    ///   app in the last 10 minutes whose text the edit box started with.
+    ///   app in the last 10 minutes whose text the edit box started with;
+    /// - a draft moved to another box: the very same text emptied from another field of the app at
+    ///   most 5 s before it went into this empty one and was sent.
     ///   They are marked not sent; returns how many.
     pub fn supersede_sends(&self, field_key: &str, before: &str, after: &str, at: f64, own_id: i64) -> Result<usize> {
         let (b, a) = (crate::edits::words(before), crate::edits::words(after));
@@ -1397,13 +1407,20 @@ impl Store {
             let w = crate::edits::words(t);
             let blip = same_field(k) && at - when <= 15.0 && w.split(' ').count() >= 3 && a.len() > w.len() && a.starts_with(&w);
             let edited = is_edit && !b.is_empty() && w == b && b != a;
-            blip || edited
+            let moved = !same_field(k) && at - when <= 5.0 && b.is_empty() && w.split(' ').count() >= 3 && w == a;
+            blip || edited || moved
         }).map(|r| r.0).collect();
-        for id in &ids {
-            self.conn.execute("UPDATE edits SET outcome='blurred' WHERE id=?1", [id])?;
-            self.conn.execute("UPDATE events SET detail=json_set(detail, '$.outcome', 'blurred') WHERE edit_id=?1 AND kind='typing_end'", [id])?;
+        for &id in &ids {
+            self.mark_unsent(id)?;
         }
         Ok(ids.len())
+    }
+
+    fn mark_unsent(&self, id: i64) -> Result<()> {
+        self.conn.execute("UPDATE edits SET outcome='blurred' WHERE id=?1", [id])?;
+        self.conn.execute("DELETE FROM events WHERE edit_id=?1 AND kind='typing_sent_seen'", [id])?;
+        self.conn.execute("UPDATE events SET detail=json_set(detail, '$.outcome', 'blurred') WHERE edit_id=?1 AND kind='typing_end'", [id])?;
+        Ok(())
     }
 
     /// Whether a longer message containing `text` was sent from another field of the same app in

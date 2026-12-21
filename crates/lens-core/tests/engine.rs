@@ -759,3 +759,39 @@ fn editing_a_sent_message_replaces_it_instead_of_counting_twice() {
     e.tick(400.0);
     assert_eq!(sent_texts(&e), vec!["please check my notes and write a TLDR today".to_string()]);
 }
+
+#[test]
+fn a_form_field_that_empties_is_not_a_sent_message() {
+    let (_d, r, mut e) = setup();
+    slack_in(&r, &mut e, "New letter", 100.0);
+    let subject = FocusInfo { role: "AXTextField".into(), subrole: None, name: Some("Temat".into()), path: "AXWebArea > AXGroup > AXTextField".into() };
+    type_into(&mut e, &r, subject, &[(111.0, "request to speed up"), (112.0, "request to speed up the case")]);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 113.0), 113.0);
+    // The page then shows the subject back, as forms do.
+    r.0.borrow_mut().field = None;
+    r.0.borrow_mut().window = Some(window("New letter", Some("app://-/index.html"), &["Preview", "request to speed up the case"]));
+    e.on_signal(&sig(SignalKind::WindowChanged, 5, 116.0), 116.0);
+    e.tick(116.2);
+    e.tick(400.0);
+    let rows = e.store().recent_edits(0.0, 10).unwrap();
+    assert_eq!(rows.len(), 1, "the text is still kept");
+    assert_eq!(rows[0].after, "request to speed up the case");
+    assert!(sent_texts(&e).is_empty());
+}
+
+#[test]
+fn a_draft_cut_from_one_chat_and_sent_in_another_counts_once_where_it_was_sent() {
+    let (_d, r, mut e) = setup();
+    slack_in(&r, &mut e, "Chat A", 100.0);
+    type_into(&mut e, &r, composer(), &[(111.0, "why did we add"), (112.0, "why did we add slide three")]);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 113.0), 113.0);
+    slack_in(&r, &mut e, "Chat B", 114.0);
+    type_into(&mut e, &r, composer(), &[(115.0, "why did we add slide three")]);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 116.0), 116.0);
+    e.tick(400.0);
+    let sent: Vec<(String, String)> = e.store().recent_edits(0.0, 20).unwrap().into_iter().filter(|x| x.outcome == "cleared").map(|x| (x.window_title, x.after)).collect();
+    assert_eq!(sent, vec![("Chat B".to_string(), "why did we add slide three".to_string())]);
+}

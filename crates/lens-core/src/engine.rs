@@ -566,7 +566,10 @@ impl<R: Reader> Engine<R> {
             if s.outcome == crate::edits::Outcome::Cleared && !crate::edits::is_search_field(&s.field_key)
                 && let Some(meta) = self.sessions.get(&s.id)
             {
-                if self.fill_marks.as_ref().is_some_and(|m| m.replaced_hint(&meta.surface.bundle_id, s.updated_at, &s.after)) {
+                if !is_message_box(&s, meta) {
+                    s.outcome = crate::edits::Outcome::Blurred;
+                    self.count("typing form field emptied");
+                } else if self.fill_marks.as_ref().is_some_and(|m| m.replaced_hint(&meta.surface.bundle_id, s.updated_at, &s.after)) {
                     s.outcome = crate::edits::Outcome::Blurred;
                     s.after.clear();
                     self.count("typing hint replaced by fill");
@@ -613,7 +616,7 @@ impl<R: Reader> Engine<R> {
                 self.last_focus_key = None;
             }
             // No clear was seen (a replaced composer, a missed read): it may still show up as sent.
-            if s.outcome != crate::edits::Outcome::Cleared && words(&s.after).split(' ').count() >= 3 {
+            if s.outcome != crate::edits::Outcome::Cleared && is_message_box(&s, &meta) && words(&s.after).split(' ').count() >= 3 {
                 let bundle = meta.surface.bundle_id.clone();
                 self.unconfirmed.push((s, meta));
                 if let Some(&(at, _)) = self.shown.get(&bundle) {
@@ -663,6 +666,12 @@ impl<R: Reader> Engine<R> {
             }
         }
     }
+}
+
+/// Whether a typing session was in a box that takes messages or text, not a form field (an email, a
+/// subject, a sign-in name) that empties when the form is done.
+fn is_message_box(s: &EditSession, meta: &SessionMeta) -> bool {
+    crate::edits::is_message_field(Some(&meta.role), s.field_key.rsplit('|').next())
 }
 
 /// Identifies one text field: app, window (minus unread counters), control path and name.
