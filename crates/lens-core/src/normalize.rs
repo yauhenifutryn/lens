@@ -150,12 +150,38 @@ pub fn query_evolved(old: &str, new: &str) -> bool {
     })
 }
 
-/// "The same place". With a URL: app + `place(url)`; the title is ignored because browsers
-/// update it after the address (the first frame of a new page carries the old title), and a page
-/// keeps its identity when its title changes. Without one: app + window title (minus unread counters).
-pub fn surface_key(bundle_id: &str, window_title: &str, url: Option<&str>) -> String {
+/// What tells one place from another: the page a URL names, or the window title. The title of a web
+/// page is ignored, because browsers update it after the address (the first frame of a new page
+/// carries the old title) and a page keeps its identity when its title changes. A desktop app built
+/// on web technology shows one address of its own whatever is open (`app://-/index.html`), so there
+/// the title decides.
+pub fn identity(bundle_id: &str, window_title: &str, url: Option<&str>) -> (Option<String>, String) {
+    let title = normalize_title(window_title);
     match url.filter(|u| !u.is_empty()) {
-        Some(u) => sha(&format!("{bundle_id}|url|{}", place(u))),
-        None => sha(&format!("{bundle_id}|{}|", normalize_title(window_title))),
+        Some(u) if title.is_empty() || u.starts_with("http") || crate::privacy::is_browser(bundle_id) => (Some(place(u)), String::new()),
+        _ => (None, title),
+    }
+}
+
+/// "The same place" (see `identity`) as a key.
+pub fn surface_key(bundle_id: &str, window_title: &str, url: Option<&str>) -> String {
+    match identity(bundle_id, window_title, url) {
+        (Some(place), _) => sha(&format!("{bundle_id}|url|{place}")),
+        (None, title) => sha(&format!("{bundle_id}|{title}|")),
+    }
+}
+
+/// Whether a window title only repeats the app's name.
+pub fn is_generic_title(app: &str, title: &str) -> bool {
+    let t = normalize_title(title);
+    t.is_empty() || t.eq_ignore_ascii_case(strip_invisible(app).trim())
+}
+
+/// The name to file a window under: its title, or the title of the page in it when the window only
+/// says the app's name (every Claude window is called "Claude").
+pub fn window_name(app: &str, window_title: &str, page_title: Option<&str>) -> String {
+    match page_title {
+        Some(p) if is_generic_title(app, window_title) && !p.trim().is_empty() => p.trim().to_string(),
+        _ => window_title.to_string(),
     }
 }

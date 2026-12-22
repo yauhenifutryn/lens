@@ -558,6 +558,7 @@ impl Store {
         self.repair_moved_drafts()?;
         self.repair_split_sends()?;
         self.repair_invisible_names()?;
+        self.repair_app_windows()?;
         const KEY: &str = "repair_newline_sends_v1";
         let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
         if done.is_some() {
@@ -868,6 +869,129 @@ impl Store {
         Ok(())
     }
 
+    /// One-time repair (2026-12-22): an app that shows one address whatever is open (ChatGPT for Mac)
+    /// had all its chats on one row, under the name of the last one; and Claude's pages were called
+    /// "Claude". Each chat gets its own row, named by what the window said at the time.
+    fn repair_app_windows(&self) -> Result<()> {
+        use crate::normalize::{identity, is_generic_title, normalize_title};
+        const KEY: &str = "repair_app_windows_v1";
+        let done: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key=?1", [KEY], |r| r.get(0)).optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let surfaces: Vec<(i64, SurfaceInfo)> = tx.prepare("SELECT id, bundle_id, app_name, window_title, url FROM surfaces WHERE is_browser=0 AND url IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, SurfaceInfo { bundle_id: r.get(1)?, app_name: r.get(2)?, window_title: r.get(3)?, url: r.get(4)?,
+                is_browser: false, is_private_window: false })))?.collect::<Result<_>>()?;
+        let (mut moved, mut renamed) = (Vec::new(), Vec::new());
+        for (id, s) in surfaces {
+            let snaps: Vec<(i64, String)> = tx.prepare("SELECT id, text FROM snapshots WHERE surface_id=?1 ORDER BY last_seen_at DESC")?
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?;
+            // A page at a web address stays one row; it only lacks its name. The page's own title is
+            // its first line that ends in the app's name ("Trip plan - Claude Code").
+            if identity(&s.bundle_id, "x", s.url.as_deref()).0.is_some() {
+                let named = |l: &&str| {
+                    let short = crate::digest::clean_title(&s.app_name, l);
+                    !short.is_empty() && short.chars().count() < l.trim().chars().count() && l.trim().starts_with(&short)
+                };
+                if is_generic_title(&s.app_name, &s.window_title)
+                    && let Some(name) = snaps.iter().find_map(|(_, t)| t.lines().take(1).find(named)) {
+                    tx.execute("UPDATE surfaces SET window_title=?2 WHERE id=?1", params![id, name.trim()])?;
+                    renamed.push(id);
+                }
+                continue;
+            }
+            // The names this window is known to have had, by event and by typing session.
+            type Ev = (i64, String, Option<i64>, Option<i64>, Option<String>);
+            let events: Vec<Ev> = tx.prepare(
+                "SELECT id, kind, snapshot_id, edit_id, json_extract(detail, '$.title') FROM events WHERE surface_id=?1 ORDER BY at, id")?
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_>>()?;
+            let edits: std::collections::HashMap<i64, String> = tx.prepare("SELECT id, field_key FROM edits WHERE surface_id=?1")?
+                .query_map([id], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>>>()?.into_iter()
+                .filter_map(|(e, k)| k.split('|').nth(1).map(|t| (e, t.to_string()))).collect();
+            let mut names: std::collections::HashSet<String> = edits.values().cloned().collect();
+            names.extend(events.iter().filter_map(|e| e.4.as_deref()).map(normalize_title));
+            let own = normalize_title(&s.window_title);
+            names.insert(own.clone());
+            names.remove("");
+            // A window that never said its name stays as it is.
+            let snaps: std::collections::HashMap<i64, String> = snaps.into_iter().filter_map(|(n, text)| {
+                text.lines().map(normalize_title).find(|l| names.contains(l)).map(|t| (n, t))
+            }).collect();
+            let mut rows: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+            let mut row = |title: &str| -> Result<i64> {
+                if let Some(&r) = rows.get(title) {
+                    return Ok(r);
+                }
+                let key = surface_key(&s.bundle_id, title, s.url.as_deref());
+                let known: Option<i64> = tx.query_row("SELECT id FROM surfaces WHERE surface_key=?1", [&key], |r| r.get(0)).optional()?;
+                let r = match known {
+                    Some(r) => r,
+                    None if title == own => {
+                        tx.execute("UPDATE surfaces SET surface_key=?2 WHERE id=?1", params![id, key])?;
+                        id
+                    }
+                    None => {
+                        tx.execute("INSERT INTO surfaces(surface_key, bundle_id, app_name, window_title, url, is_browser, first_seen_at, last_seen_at)
+                                    SELECT ?2, bundle_id, app_name, ?3, url, 0, first_seen_at, last_seen_at FROM surfaces WHERE id=?1", params![id, key, title])?;
+                        tx.last_insert_rowid()
+                    }
+                };
+                rows.insert(title.to_string(), r);
+                Ok(r)
+            };
+            let home = row(&own)?;
+            for (n, t) in &snaps {
+                let to = row(t)?;
+                if to != id {
+                    // Two rows of one text, from two addresses of the same chat: both stay.
+                    tx.execute("UPDATE snapshots SET surface_id=?2, stable_hash=CASE WHEN EXISTS(SELECT 1 FROM snapshots o WHERE o.surface_id=?2
+                                  AND o.stable_hash=snapshots.stable_hash) THEN stable_hash || '#' || id ELSE stable_hash END WHERE id=?1", params![n, to])?;
+                }
+            }
+            for (e, t) in &edits {
+                tx.execute("UPDATE edits SET surface_id=?2 WHERE id=?1", params![e, row(t)?])?;
+            }
+            let mut now = home;
+            for (e, kind, snap, edit, title) in events {
+                let name = snap.and_then(|n| snaps.get(&n).cloned()).or_else(|| edit.and_then(|n| edits.get(&n).cloned()))
+                    .or_else(|| title.filter(|_| kind == "surface_enter").map(|t| normalize_title(&t)));
+                if let Some(t) = name.filter(|t| !t.is_empty()) {
+                    now = row(&t)?;
+                }
+                tx.execute("UPDATE events SET surface_id=?2 WHERE id=?1", params![e, now])?;
+            }
+            moved.extend(rows.into_values());
+            if home != id {
+                // Its chat already has a row (another address of the same app): nothing stays here.
+                tx.execute("UPDATE snapshots SET surface_id=?2, stable_hash=stable_hash || '#' || id WHERE surface_id=?1", params![id, home])?;
+                tx.execute("DELETE FROM surfaces WHERE id=?1", [id])?;
+            }
+        }
+        moved.sort_unstable();
+        moved.dedup();
+        for id in &moved {
+            tx.execute(
+                "UPDATE surfaces SET total_dwell_s=(SELECT coalesce(sum(dwell_s), 0) FROM events WHERE surface_id=?1),
+                   first_seen_at=coalesce((SELECT min(at) FROM events WHERE surface_id=?1), first_seen_at),
+                   last_seen_at=max(coalesce((SELECT max(at) FROM events WHERE surface_id=?1), 0), coalesce((SELECT max(last_seen_at) FROM snapshots WHERE surface_id=?1), 0))
+                 WHERE id=?1", [id])?;
+        }
+        for id in moved.iter().chain(&renamed) {
+            tx.execute("DELETE FROM snapshots_fts WHERE rowid IN (SELECT id FROM snapshots WHERE surface_id=?1)", [id])?;
+            tx.execute("INSERT INTO snapshots_fts(rowid, text, window_title, app_name, url)
+                          SELECT n.id, n.text, s.window_title, s.app_name, coalesce(s.url, '') FROM snapshots n JOIN surfaces s ON s.id=n.surface_id WHERE s.id=?1", [id])?;
+            tx.execute("DELETE FROM edits_fts WHERE rowid IN (SELECT id FROM edits WHERE surface_id=?1)", [id])?;
+            tx.execute("INSERT INTO edits_fts(rowid, after_text, deleted, window_title, app_name)
+                          SELECT e.id, e.after_text, (SELECT coalesce(group_concat(value, char(10)), '') FROM json_each(e.deleted_fragments)), s.window_title, s.app_name
+                          FROM edits e JOIN surfaces s ON s.id=e.surface_id WHERE s.id=?1", [id])?;
+        }
+        tx.execute("INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                   params![KEY, format!("{} split, {} named", moved.len(), renamed.len())])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// One-time repair (2026-12-19): a half draft emptied right after its full version was sent from
     /// another conversation of the same app (see sent_elsewhere_containing) was stored as a send.
     fn repair_moved_drafts(&self) -> Result<()> {
@@ -929,6 +1053,7 @@ impl Store {
         let known: Option<i64> = tx.query_row("SELECT id FROM surfaces WHERE surface_key=?1", [&key], |r| r.get(0)).optional()?;
         // A search box that mirrors into the URL rewrites it on every keystroke: keep one surface.
         if known.is_none()
+            && crate::normalize::identity(&s.bundle_id, &s.window_title, s.url.as_deref()).0.is_some()
             && let (Some(url), Some((id, bundle, last_url, at))) = (s.url.as_deref(), last.as_mut())
             && *bundle == s.bundle_id
             && now - *at <= gap
@@ -943,10 +1068,12 @@ impl Store {
         let id: i64 = tx.query_row(
             "INSERT INTO surfaces(surface_key, bundle_id, app_name, window_title, url, is_browser, first_seen_at, last_seen_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?7)
-             ON CONFLICT(surface_key) DO UPDATE SET window_title=excluded.window_title, url=excluded.url,
-               app_name=excluded.app_name, last_seen_at=max(last_seen_at, excluded.last_seen_at)
+             ON CONFLICT(surface_key) DO UPDATE SET window_title=CASE WHEN ?8 THEN window_title ELSE excluded.window_title END,
+               url=excluded.url, app_name=excluded.app_name, last_seen_at=max(last_seen_at, excluded.last_seen_at)
              RETURNING id",
-            params![key, s.bundle_id, s.app_name, s.window_title, s.url, s.is_browser, now],
+            // A page keeps its name when its window says only the app's for a moment.
+            params![key, s.bundle_id, s.app_name, s.window_title, s.url, s.is_browser, now,
+                    crate::normalize::is_generic_title(&s.app_name, &s.window_title)],
             |r| r.get(0),
         )?;
         *last = Some((id, s.bundle_id.clone(), s.url.clone().unwrap_or_default(), now));

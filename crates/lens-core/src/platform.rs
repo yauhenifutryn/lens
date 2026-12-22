@@ -29,6 +29,8 @@ pub struct FocusInfo {
 #[derive(Debug, Clone, Default)]
 pub struct WindowRead {
     pub title: String,
+    /// The title of the first web page in the window, which can say more than the window's own.
+    pub page_title: Option<String>,
     pub url: Option<String>,
     /// Visible text in document order, one entry per text-bearing element.
     pub lines: Vec<String>,

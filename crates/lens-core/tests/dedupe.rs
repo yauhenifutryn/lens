@@ -120,3 +120,27 @@ fn unread_counts_inside_a_title_do_not_make_it_another_window() {
     assert_eq!(normalize_title("executive-board (Channel) - START Warsaw - 12 new items - Slack"), base);
     assert_eq!(normalize_title("(3) Inbox - Gmail"), "Inbox - Gmail");
 }
+
+#[test]
+fn an_app_whose_address_never_changes_tells_its_chats_apart_by_title() {
+    let chat = |title: &str, url: &str| surface_key("com.openai.codex", title, Some(url));
+    assert_ne!(chat("Venture notes", "app://-/index.html"), chat("Install tests", "app://-/index.html"));
+    assert_eq!(chat("Venture notes", "app://-/index.html"), chat("(2) Venture notes", "app://-/index.html?restoreLastRoute=1"));
+    // An app window at a web address, and a local file in a browser, are still the page the address names.
+    let app = |title: &str| surface_key("com.anthropic.claudefordesktop", title, Some("https://claude.ai/chat/1"));
+    assert_eq!(app("Claude"), app("Trip plan - Claude"));
+    let slides = |title: &str| surface_key("com.apple.Safari", title, Some("file:///Users/me/deck.html"));
+    assert_eq!(slides("1. Cover"), slides("2. Team"));
+    // Without a title the address is all there is.
+    assert_ne!(chat("", "file:///a.html"), chat("", "file:///b.html"));
+}
+
+#[test]
+fn a_window_named_after_its_app_takes_the_name_of_the_page_in_it() {
+    use lens_core::normalize::window_name;
+    assert_eq!(window_name("Claude", "Claude", Some("Trip plan - Claude Code")), "Trip plan - Claude Code");
+    assert_eq!(window_name("Claude", "", Some("Trip plan")), "Trip plan");
+    assert_eq!(window_name("Claude", "Claude", None), "Claude");
+    assert_eq!(window_name("Claude", "Claude", Some("Claude")), "Claude");
+    assert_eq!(window_name("Safari", "Docs", Some("Another frame")), "Docs", "a real title stays");
+}

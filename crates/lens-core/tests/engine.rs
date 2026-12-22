@@ -871,3 +871,38 @@ fn the_loop_sleeps_until_there_is_work_on_a_still_screen() {
     }
     assert!(turns <= 60, "{turns} turns in 30 s: the loop is spinning");
 }
+
+/// The first message of a new chat: the app renames its window as the message goes out, so the box is
+/// never seen empty under the old name.
+fn first_message(text: &str, shown_as: &str) -> Vec<String> {
+    let (_d, r, mut e) = setup();
+    slack_in(&r, &mut e, "ChatGPT", 100.0);
+    type_into(&mut e, &r, new_chat_composer(), &[(111.0, "please"), (112.0, text)]);
+    r.0.borrow_mut().window = Some(window("Compare models", Some("app://-/index.html"), &["Compare models", shown_as, "Thinking"]));
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::TitleChanged, 5, 114.0), 114.0);
+    e.tick(114.5);
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 115.0), 115.0);
+    e.tick(116.0);
+    e.tick(120.0);
+    e.tick(400.0);
+    e.tick(800.0);
+    sent_texts(&e)
+}
+
+#[test]
+fn the_first_message_of_a_new_chat_counts_as_sent_when_the_window_is_renamed() {
+    let text = "please compare the three free models we discussed today";
+    assert_eq!(first_message(text, text), vec![text.to_string()]);
+    assert!(first_message(text, "an older answer about something else").is_empty(), "not shown: a draft left behind");
+}
+
+#[test]
+fn a_long_message_the_chat_shows_cut_short_still_counts_as_sent() {
+    let text = (0..400).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+    let cut = (0..300).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ") + "\nShow more";
+    assert_eq!(first_message(&text, &cut), vec![text.clone()]);
+    // Only the opening is shown, as when a shorter message that began the same way was sent before.
+    let opening = (0..30).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+    assert!(first_message(&text, &opening).is_empty());
+}

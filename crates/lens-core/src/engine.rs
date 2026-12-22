@@ -666,7 +666,7 @@ impl<R: Reader> Engine<R> {
                 continue;
             }
             let text = words(&s.after);
-            let seen = meta.surface.bundle_id == bundle && at >= s.updated_at && shown.contains(&text) && !meta.shown_at_start.contains(&text);
+            let seen = meta.surface.bundle_id == bundle && at >= s.updated_at && shows_message(&shown, &text) && !shows_message(&meta.shown_at_start, &text);
             // Gmail closes a new email's window on send and says "Message sent" instead.
             let noticed = meta.surface.bundle_id == bundle
                 && crate::edits::is_gmail(&meta.surface.window_title, meta.surface.url.as_deref())
@@ -688,6 +688,14 @@ impl<R: Reader> Engine<R> {
             }
         }
     }
+}
+
+/// Whether the words on screen hold a typed message: all of it, or for a long one its first
+/// SHOWN_WORDS, since chats cut long messages short ("Show more").
+fn shows_message(shown: &str, text: &str) -> bool {
+    const SHOWN_WORDS: usize = 100;
+    let opening = text.match_indices(' ').nth(SHOWN_WORDS - 1).map_or(text, |(i, _)| &text[..i]);
+    shown.contains(opening)
 }
 
 /// Whether a typing session was in a box that takes messages or text, not a form field (an email, a

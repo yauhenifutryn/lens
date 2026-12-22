@@ -227,6 +227,9 @@ impl EditTracker {
     pub fn change(&mut self, field_key: &str, value: &str, now: f64) -> Option<EditSession> {
         let value = content(value);
         let Some(prev) = self.baselines.get(field_key).cloned() else {
+            // Another field is read now, so typing elsewhere is over: a new chat whose window was
+            // renamed as its first message went out, or a focus change that was not announced.
+            self.close_others(field_key, Outcome::Blurred);
             self.baselines.insert(field_key.to_string(), value.to_string());
             return None;
         };

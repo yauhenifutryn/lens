@@ -39,13 +39,10 @@ impl Visit {
     }
 }
 
-/// The page identity, the same rule as the store's surfaces: the place a URL names, else the title.
+/// The page identity, the same rule as the store's surfaces.
 fn key(s: &SnapshotRow) -> (String, String) {
-    let place = match s.url.as_deref().filter(|u| !u.is_empty()) {
-        Some(u) => crate::normalize::place(u),
-        None => s.window_title.clone(),
-    };
-    (s.bundle_id.clone(), place)
+    let (place, title) = crate::normalize::identity(&s.bundle_id, &s.window_title, s.url.as_deref());
+    (s.bundle_id.clone(), place.unwrap_or(title))
 }
 
 pub fn domain(url: &str) -> Option<String> {
@@ -236,34 +233,39 @@ pub fn passage(text: &str, query: &str, max: usize) -> Option<String> {
     if hits.is_empty() {
         return None;
     }
-    // The densest window: most distinct query words starting within `max` chars, then most matches.
-    let mut best = (0usize, 0usize, 0usize, 0usize); // (distinct, count, first start, last end)
+    // The best window: most distinct query words within `max` chars, then (three or more of them) the
+    // words closest together, since that is the line meant, then most matches.
+    let mut best = ((0usize, 0usize, 0usize), 0usize, 0usize); // (score, first start, last end)
     for (j, h) in hits.iter().enumerate() {
         let mut seen = vec![false; stems.len()];
-        let (mut count, mut end) = (0, h.1);
+        let (mut distinct, mut count, mut end, mut met) = (0, 0, h.1, h.1);
         for g in hits[j..].iter().take_while(|g| g.1 <= h.0 + max) {
-            seen[g.2.unwrap_or(0)] = true;
+            if !std::mem::replace(&mut seen[g.2.unwrap_or(0)], true) {
+                distinct += 1;
+                met = g.1; // the last new word: from here on only repeats
+            }
             count += 1;
             end = g.1;
         }
-        let distinct = seen.iter().filter(|x| **x).count();
-        if (distinct, count) > (best.0, best.1) {
-            best = (distinct, count, h.0, end);
+        let close = if distinct >= 3 { max.saturating_sub(met - h.0) / 25 } else { 0 };
+        if (distinct, close, count) > best.0 {
+            best = ((distinct, close, count), h.0, if distinct >= 3 { met } else { end });
         }
     }
     // Centre the matched span in the window, then snap to word boundaries.
-    let span = best.3 - best.2;
+    let (_, first, last) = best;
+    let span = last - first;
     let pad = max.saturating_sub(span) / 2;
-    let mut a = best.2.saturating_sub(pad);
+    let mut a = first.saturating_sub(pad);
     let mut b = (a + max).min(chars.len());
     a = b.saturating_sub(max).min(a);
     if a > 0 {
-        while a < best.2 && chars[a - 1].is_alphanumeric() {
+        while a < first && chars[a - 1].is_alphanumeric() {
             a += 1;
         }
     }
     if b < chars.len() {
-        while b > best.3 && chars[b].is_alphanumeric() {
+        while b > last && chars[b].is_alphanumeric() {
             b -= 1;
         }
     }

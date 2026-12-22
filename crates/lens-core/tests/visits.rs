@@ -161,3 +161,16 @@ fn around_finds_other_word_forms() {
     let text = "header\nFaktura nr 12 za listopad\nfooter";
     assert_eq!(around(text, "fakturę", 0).as_deref(), Some("…\nFaktura nr 12 za listopad\n…"));
 }
+
+#[test]
+fn a_passage_centres_on_the_line_that_holds_the_words_together() {
+    // The words also occur one by one over a long stretch, more often than in the line meant.
+    let scattered = "budget talk goes on here for a while. dinner was mentioned. some partner said so. budget again. ".repeat(4);
+    let gap = "nothing to see in this part of the page at all. ".repeat(20);
+    let text = format!("{scattered}\n{gap}\npartner dinner budget\n4,200 zl, approved by Anna\n{gap}");
+    let p = lens_core::visits::passage(&text, "partner dinner budget", 300).unwrap();
+    assert!(p.contains("4,200 zl, approved by Anna"), "{p}");
+    // One or two words: the stretch that says most about them, not a lone title.
+    let p = lens_core::visits::passage(&text, "partner budget", 300).unwrap();
+    assert!(p.contains("budget talk"), "{p}");
+}

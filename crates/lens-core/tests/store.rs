@@ -819,3 +819,65 @@ fn a_long_gap_after_a_moment_is_reported_and_a_short_pause_is_not() {
     assert_eq!(s.gap_after(100.0).unwrap(), None, "the gap began much later");
     assert_eq!(s.gap_after(9050.0).unwrap(), None, "still paused now, not a known gap");
 }
+
+#[test]
+fn a_page_keeps_its_name_when_its_window_says_only_the_app_for_a_moment() {
+    let (_d, mut s) = temp_store();
+    let at = |title: &str| SurfaceInfo { window_title: title.into(), ..claude() };
+    s.record_snapshot(&input_on("Trip plan\nbook the train", at("Trip plan - Claude"), ""), 10.0).unwrap();
+    s.record_snapshot(&input_on("Trip plan\nbook the train and hotel", at("Claude"), ""), 500.0).unwrap();
+    assert_eq!(s.search("hotel", 5).unwrap()[0].window_title, "Trip plan - Claude");
+    s.record_snapshot(&input_on("Trip plan\nbook the plane", at("Rome plan - Claude"), ""), 900.0).unwrap();
+    assert_eq!(s.search("plane", 5).unwrap()[0].window_title, "Rome plan - Claude", "a real new name replaces it");
+}
+
+#[test]
+fn chats_filed_under_one_app_window_are_split_by_name_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lens.db");
+    let gpt = |title: &str| surface(title, Some("app://-/index.html"), "com.openai.codex");
+    let (a, b, edit);
+    {
+        let mut s = Store::open(&path).unwrap();
+        a = s.record_snapshot(&input_on("Venture notes\ncall Inovo about dinner", gpt("Venture notes"), ""), 100.0).unwrap();
+        s.log_event(&NewEvent { at: 100.0, kind: "surface_enter".into(), bundle_id: None, app_name: None, surface_id: Some(a.surface_id),
+            snapshot_id: None, edit_id: None, detail: serde_json::json!({ "title": "Venture notes" }) }).unwrap();
+        // The text of a page updated in place starts with lines that dropped off it, then the title.
+        b = s.record_snapshot(&input_on("an older line kept\nInstall tests\nrun the installer", gpt("Install tests"), ""), 900.0).unwrap();
+        s.log_event(&NewEvent { at: 900.0, kind: "snapshot".into(), bundle_id: None, app_name: None, surface_id: Some(b.surface_id),
+            snapshot_id: Some(b.snapshot_id), edit_id: None, detail: serde_json::json!({}) }).unwrap();
+        s.log_event(&NewEvent { at: 905.0, kind: "text_focus".into(), bundle_id: None, app_name: None, surface_id: Some(a.surface_id),
+            snapshot_id: None, edit_id: None, detail: serde_json::json!({}) }).unwrap();
+        s.record_edit(&session("x", "com.openai.codex|Install tests|AXTextArea|Ask", "use the beta channel", &[], Outcome::Cleared, 910.0),
+            &gpt("Install tests"), Some("AXTextArea")).unwrap();
+        edit = s.recent_edits(0.0, 5).unwrap()[0].id;
+        s.record_snapshot(&input_on("Trip plan - Claude Code\nbook the train", claude(), ""), 2000.0).unwrap();
+    }
+    // As it was stored before: everything on the first chat's row, under the last chat's name.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(&format!(
+        "UPDATE snapshots SET surface_id={0} WHERE surface_id={1}; UPDATE events SET surface_id={0} WHERE surface_id={1};
+         UPDATE edits SET surface_id={0} WHERE surface_id={1}; DELETE FROM surfaces WHERE id={1};
+         UPDATE surfaces SET surface_key='old', window_title='Install tests' WHERE id={0};
+         DELETE FROM meta WHERE key='repair_app_windows_v1';", a.surface_id, b.surface_id)).unwrap();
+    drop(raw);
+    for _ in 0..2 {
+        let mut s = Store::open(&path).unwrap();
+        let title = |s: &Store, q: &str| {
+            let mut v: Vec<String> = s.search(q, 5).unwrap().iter().map(|h| h.window_title.clone()).collect();
+            v.dedup();
+            v
+        };
+        assert_eq!(title(&s, "Inovo"), ["Venture notes"]);
+        assert_eq!(title(&s, "installer"), ["Install tests"]);
+        assert_eq!(s.edit(edit).unwrap().unwrap().window_title, "Install tests");
+        assert_eq!(title(&s, "train"), ["Trip plan - Claude Code"]);
+        let ev = s.events(0.0, f64::MAX, 10).unwrap();
+        let on = |k: &str| ev.iter().find(|e| e.kind == k).unwrap().surface_id;
+        assert_ne!(on("surface_enter"), on("snapshot"));
+        assert_eq!(on("text_focus"), on("snapshot"), "an event with no name of its own follows the chat before it");
+        // New reads land on the repaired rows.
+        let again = s.record_snapshot(&input_on("Venture notes\ncall Inovo about dinner", gpt("Venture notes"), ""), 5000.0).unwrap();
+        assert_eq!(again.snapshot_id, a.snapshot_id);
+    }
+}
