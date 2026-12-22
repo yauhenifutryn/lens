@@ -115,6 +115,19 @@ impl Names {
     }
 }
 
+/// The text of an element with a label (title or description) and a value. Chat lists put the name in
+/// the label and the last message, its time and state in the value, so a value the label does not
+/// already say is kept next to it. A bare address (a link's target) is not text on screen.
+fn labelled(label: Option<String>, value: Option<String>) -> Option<String> {
+    let value = value.filter(|v| label.is_none() || !v.trim_start().starts_with("http"));
+    match (label, value) {
+        (Some(l), Some(v)) if l.contains(v.trim()) => Some(l),
+        (Some(l), Some(v)) if v.contains(l.trim()) => Some(v),
+        (Some(l), Some(v)) => Some(format!("{}: {}", l.trim(), v.trim())),
+        (l, v) => l.or(v),
+    }
+}
+
 fn s(v: &Option<CFRetained<CFType>>) -> Option<String> {
     v.as_ref().and_then(|v| ax::as_string(v)).filter(|s| !s.trim().is_empty())
 }
@@ -268,7 +281,7 @@ impl MacReader {
                 r.lines.push(t);
             };
             match role.as_str() {
-                "AXStaticText" => add(value.or(title).or(desc), false),
+                "AXStaticText" => add(labelled(title.or(desc), value), false),
                 x if EDITABLE_ROLES.contains(&x) => add(value, is_focused),
                 "AXWebArea" => {
                     if r.url.is_none() {
@@ -285,7 +298,7 @@ impl MacReader {
                 "AXWindow" => {} // the title is stored separately
                 x if LABEL_ROLES.contains(&x) => {
                     if title.is_some() || desc.is_some() {
-                        add(title.or(desc), false);
+                        add(labelled(title.or(desc), value), false);
                     } else if x != "AXCell" {
                         add(value, false);
                     }
@@ -464,7 +477,19 @@ pub(crate) fn choose_front(ax_pid: Option<i32>, active_pid: Option<i32>, has_win
 
 #[cfg(test)]
 mod tests {
-    use super::{PANEL_QUIET_S, choose_front, panel_is_quiet};
+    use super::{PANEL_QUIET_S, choose_front, labelled, panel_is_quiet};
+
+    #[test]
+    fn a_chat_row_keeps_its_last_message_next_to_the_name() {
+        let l = |a: &str, b: &str| labelled(Some(a.into()), Some(b.into()));
+        assert_eq!(l("Anna", "See you at 5, 17:32, Sent, Read").as_deref(), Some("Anna: See you at 5, 17:32, Sent, Read"));
+        assert_eq!(l("Send message", "Send").as_deref(), Some("Send message"), "nothing new");
+        assert_eq!(l("Total", "Total: 5 EUR").as_deref(), Some("Total: 5 EUR"));
+        assert_eq!(l("Docs", "https://docs.example.com").as_deref(), Some("Docs"));
+        assert_eq!(labelled(Some("Name only".into()), None).as_deref(), Some("Name only"));
+        assert_eq!(labelled(None, Some("body text".into())).as_deref(), Some("body text"));
+        assert_eq!(labelled(None, None), None);
+    }
 
     #[test]
     fn a_windowless_helper_holding_focus_does_not_hide_the_app_in_front() {

@@ -159,10 +159,11 @@ pub fn hour_view(d: NaiveDate, h: u32) -> Result<Value, String> {
         s.digests(&period(d, h)).unwrap_or_default().remove(&period(d, h)).map(|c| json!(c.bullets))
     };
     let acts = activities(&rows);
-    let edits: Vec<Value> = s.recent_edits(hs, 500).map_err(|e| e.to_string())?.into_iter()
+    let later = s.recent_edits(hs, 500).map_err(|e| e.to_string())?;
+    let edits: Vec<Value> = later.iter()
         .filter(|e| e.updated_at < he && !e.after.trim().is_empty() && !e.is_search).rev()
         .map(|e| json!({ "time": when(e.updated_at), "app": e.app_name, "title": e.window_title, "edit_id": e.id,
-            "status": lens_core::edits::status(&e.outcome), "text": crate::mcp::clip(e.after.trim(), 300) }))
+            "status": crate::mcp::typing_fate(e, &later)["status"], "text": crate::mcp::clip(e.after.trim(), 300) }))
         .collect();
     Ok(json!({
         "date": day_key(d),

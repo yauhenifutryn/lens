@@ -110,6 +110,41 @@ pub struct EditRow {
     pub updated_at: f64,
 }
 
+impl EditRow {
+    /// The last go that carried this unsent text on in the same field, among `rows`: the message as
+    /// it ended up, sent or not. None for a send, and for a text nothing carried on.
+    pub fn last_go<'a>(&self, rows: &'a [EditRow]) -> Option<&'a EditRow> {
+        const SOON: f64 = 900.0;
+        const LONGEST: f64 = 86_400.0;
+        let mut later: Vec<&EditRow> = rows.iter().filter(|l| l.field_key == self.field_key && l.started_at > self.started_at).collect();
+        later.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
+        let mut last: Option<&'a EditRow> = None;
+        for l in later {
+            let cur = last.unwrap_or(self);
+            let gap = l.started_at - cur.updated_at;
+            if cur.outcome == "cleared" || gap > LONGEST {
+                break;
+            }
+            // Later than SOON, only when the box still held the text.
+            let text = cur.after.trim();
+            if (gap <= SOON && crate::edits::same_message(text, &l.before, &l.after))
+                || (l.before.contains(text) && text.split_whitespace().nth(2).is_some())
+            {
+                last = Some(l);
+            }
+        }
+        last
+    }
+
+    /// The longest passage (six words or more) typed and then taken out before the text was left.
+    pub fn removed(&self) -> Option<&str> {
+        let after = crate::edits::words(&self.after);
+        self.deleted_fragments.iter().map(|f| f.trim())
+            .filter(|f| { let w = crate::edits::words(f); w.split(' ').count() >= 6 && !after.contains(&w) })
+            .max_by_key(|f| f.chars().count())
+    }
+}
+
 /// What became of Lens's own drafts over a period.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct DraftStats {
@@ -1237,7 +1272,6 @@ impl Store {
         self.edits_between(since, f64::MAX, None, limit)
     }
 
-    /// One typing session by id.
     /// For a send (the box emptied): whether its text was on screen in that app within 30 minutes
     /// after. None when the app was not read again (or the text is too short to tell). Some(false)
     /// does not prove the message stayed unsent, but a real send usually shows up in the chat.
@@ -1262,8 +1296,32 @@ impl Store {
         Ok(Some(texts.iter().any(|t| crate::edits::words(t).contains(&key))))
     }
 
+    /// One typing session by id.
     pub fn edit(&self, id: i64) -> Result<Option<EditRow>> {
         Ok(self.edits_where("e.id = ?1", params![id], 1)?.pop())
+    }
+
+    /// Goes in the same field in the two days after `e`, for `EditRow::last_go`.
+    pub fn later_goes(&self, e: &EditRow) -> Result<Vec<EditRow>> {
+        if e.outcome == "cleared" {
+            return Ok(vec![]);
+        }
+        self.edits_where("e.field_key = ?1 AND e.started_at > ?2 AND e.started_at <= ?3 + 172800", params![e.field_key, e.started_at, e.updated_at], 1000)
+    }
+
+    /// Half an hour or more without capture (locked, away, paused) that began within half an hour
+    /// after `t`, as (from, to). What happened then, on this Mac or a phone, is not in Lens.
+    pub fn gap_after(&self, t: f64) -> Result<Option<(f64, f64)>> {
+        const LONG: f64 = 1800.0;
+        let mut st = self.conn.prepare("SELECT at FROM events WHERE kind='paused' AND at >= ?1 AND at <= ?1 + ?2 ORDER BY at")?;
+        let pauses: Vec<f64> = st.query_map(params![t, LONG], |r| r.get(0))?.collect::<Result<_>>()?;
+        for p in pauses {
+            let next: Option<f64> = self.conn.query_row("SELECT min(at) FROM events WHERE kind<>'paused' AND at > ?1", [p], |r| r.get(0))?;
+            if let Some(n) = next && n - p >= LONG {
+                return Ok(Some((p, n)));
+            }
+        }
+        Ok(None)
     }
 
     /// Typing sessions last updated in `[from, to]`, newest first, optionally for one app (any case).
@@ -1614,19 +1672,21 @@ impl Store {
             "SELECT id, after_text, outcome, updated_at FROM edits
              WHERE field_key=?1 AND outcome<>'cleared' AND updated_at > ?2 AND started_at <= ?3 AND trim(after_text)<>''
              ORDER BY updated_at DESC LIMIT 50")?;
+        // The words of each later session, worked out once: many hits share a field.
+        let mut words_of: std::collections::HashMap<i64, std::collections::HashSet<String>> = std::collections::HashMap::new();
         for h in edits.iter_mut().filter(|h| h.outcome.as_deref() != Some("cleared")) {
             let Some(row) = self.edit(h.id)? else { continue };
             let rows: Vec<(i64, String, String, f64)> = later
                 .query_map(params![row.field_key, row.updated_at, until], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<Result<_>>()?;
             // Only a later version of the same text (most of its words kept), not another draft in that box.
-            let same_text = |t: &str| {
-                let now: std::collections::HashSet<String> = crate::edits::words(t).split(' ').map(String::from).collect();
-                let was: Vec<String> = crate::edits::words(&row.after).split(' ').map(String::from).collect();
-                !was.is_empty() && was.iter().filter(|w| now.contains(*w)).count() * 10 >= was.len() * 6
-            };
-            let versions = 1 + rows.iter().filter(|r| same_text(&r.1)).count() as i64;
-            if let Some((id, text, outcome, at)) = rows.into_iter().find(|r| same_text(&r.1)) {
+            let was = crate::edits::words(&row.after);
+            let same: Vec<_> = rows.into_iter().filter(|(id, text, ..)| {
+                let now = words_of.entry(*id).or_insert_with(|| crate::edits::words(text).split(' ').map(String::from).collect());
+                was.split(' ').filter(|w| now.contains(*w)).count() * 10 >= was.split(' ').count() * 6
+            }).collect();
+            let versions = 1 + same.len() as i64;
+            if let Some((id, text, outcome, at)) = same.into_iter().next() {
                 h.id = id;
                 h.text = Some(if text.chars().count() > 600 { format!("{}…", text.chars().take(600).collect::<String>()) } else { text });
                 h.outcome = Some(outcome);

@@ -800,3 +800,22 @@ fn messages_typed_in_a_window_do_not_bury_the_page_a_search_names() {
     let typed: Vec<_> = s.search("board meeting", 20).unwrap().into_iter().filter(|h| h.kind == HitKind::Edit).collect();
     assert_eq!(typed[0].text.as_deref(), Some("the board meeting moved to Friday"));
 }
+
+#[test]
+fn a_long_gap_after_a_moment_is_reported_and_a_short_pause_is_not() {
+    let (_d, mut s) = temp_store();
+    let mut log = |at: f64, kind: &str| {
+        s.log_event(&NewEvent { at, kind: kind.into(), bundle_id: None, app_name: None, surface_id: None, snapshot_id: None, edit_id: None,
+            detail: serde_json::json!({ "reason": "user idle" }) }).unwrap();
+    };
+    log(1000.0, "app_switch");
+    log(1100.0, "paused");
+    log(1300.0, "app_switch");
+    log(2000.0, "paused");
+    log(2005.0, "paused");
+    log(9000.0, "app_switch");
+    log(9100.0, "paused");
+    assert_eq!(s.gap_after(1050.0).unwrap(), Some((2000.0, 9000.0)));
+    assert_eq!(s.gap_after(100.0).unwrap(), None, "the gap began much later");
+    assert_eq!(s.gap_after(9050.0).unwrap(), None, "still paused now, not a known gap");
+}
