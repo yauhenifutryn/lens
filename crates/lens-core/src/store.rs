@@ -1250,6 +1250,17 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// The person turns out to have left at `at`: what was on screen after that was not viewed.
+    pub fn end_viewing(&mut self, at: f64) -> Result<()> {
+        // Through the index: reaching the times in the table itself walks every page of text.
+        self.conn.execute(
+            "UPDATE snapshots SET duration_s=max(0, duration_s - (last_seen_at - ?1))
+             WHERE duration_s > 0 AND id IN (SELECT id FROM snapshots INDEXED BY snapshots_times WHERE last_seen_at > ?1)",
+            [at],
+        )?;
+        Ok(())
+    }
+
     /// Records how long a surface stayed in front, on its `surface_enter` event and the surface total.
     pub fn close_dwell(&mut self, event_id: i64, surface_id: i64, dwell: f64) -> Result<()> {
         let tx = self.conn.transaction()?;

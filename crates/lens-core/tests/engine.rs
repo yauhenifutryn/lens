@@ -178,12 +178,99 @@ fn idle_user_pauses_polling_once() {
     r.0.borrow_mut().app = Some(safari());
     r.0.borrow_mut().window = Some(window("A", Some("https://a.com"), &["first"]));
     e.tick(100.0);
-    r.0.borrow_mut().idle = 500.0;
+    r.0.borrow_mut().idle = 700.0;
     r.0.borrow_mut().window = Some(window("A", Some("https://a.com"), &["changed while away"]));
     e.tick(102.0);
     e.tick(104.0);
     assert_eq!(e.store().status().unwrap().snapshot_count, 1);
     assert_eq!(kinds(&e).iter().filter(|k| *k == "paused").count(), 1);
+}
+
+/// Seconds in front, visit by visit.
+fn visits(e: &Engine<FakeReader>) -> Vec<Option<f64>> {
+    e.store().events(0.0, f64::MAX, 1000).unwrap().into_iter().filter(|e| e.kind == "surface_enter").map(|e| e.dwell_s).collect()
+}
+
+/// A page read or watched from `from` to `to` with nobody touching the Mac; its text grows all along.
+fn watch(r: &FakeReader, e: &mut Engine<FakeReader>, from: f64, to: f64) {
+    r.0.borrow_mut().app = Some(safari());
+    let mut t = from;
+    while t <= to {
+        r.0.borrow_mut().idle = t - from;
+        r.0.borrow_mut().window = Some(window("Chat", Some("https://a.com/chat"), &["a question about visas", &format!("line {t} of the answer")]));
+        e.tick(t);
+        t += 2.0;
+    }
+}
+
+#[test]
+fn reading_for_minutes_without_touching_anything_is_still_captured_and_counted() {
+    let (_d, r, mut e) = setup();
+    watch(&r, &mut e, 100.0, 500.0);
+    assert_eq!(kinds(&e).iter().filter(|k| *k == "paused").count(), 0);
+    assert!(!e.store().search("line 480", 10).unwrap().is_empty(), "text that came up while reading is kept");
+    r.0.borrow_mut().idle = 0.0;
+    r.0.borrow_mut().app = Some(notes());
+    r.0.borrow_mut().window = Some(window("Plan", None, &["back at work"]));
+    e.on_signal(&sig(SignalKind::AppActivated, 2, 502.0), 502.0);
+    e.tick(503.0);
+    assert_eq!(visits(&e)[0], Some(402.0));
+}
+
+#[test]
+fn a_page_that_changes_by_itself_does_not_bring_an_absent_person_back() {
+    let (_d, r, mut e) = setup();
+    watch(&r, &mut e, 100.0, 110.0);
+    for i in 0..5 {
+        let at = 800.0 + f64::from(i) * 10.0;
+        r.0.borrow_mut().idle = at - 104.0;
+        r.0.borrow_mut().window = Some(window("Chat", Some("https://a.com/chat"), &["a question about visas", &format!("written while away {i}")]));
+        e.on_signal(&sig(SignalKind::TitleChanged, 1, at), at);
+        e.tick(at + 0.5);
+        e.tick(at + 4.0);
+    }
+    assert_eq!(kinds(&e).iter().filter(|k| *k == "paused").count(), 1);
+    assert_eq!(visits(&e).len(), 1, "no visits of nobody");
+    assert!(visits(&e)[0].unwrap() < 10.0, "{:?}", visits(&e));
+    assert!(!e.store().search("written while away", 10).unwrap().is_empty(), "the text itself is kept");
+    // The person comes back to the same page.
+    r.0.borrow_mut().idle = 0.0;
+    e.tick(900.0);
+    assert_eq!(visits(&e).len(), 2);
+}
+
+#[test]
+fn the_wait_before_the_screen_locks_by_itself_is_not_viewing_time() {
+    let lock = |idle_at_lock: f64| {
+        let (_d, r, mut e) = setup();
+        r.0.borrow_mut().app = Some(safari());
+        r.0.borrow_mut().window = Some(window("Docs", Some("https://docs.example.com"), &["A page someone is reading"]));
+        let mut t = 100.0;
+        while t <= 500.0 {
+            r.0.borrow_mut().idle = f64::clamp(t - 200.0, 0.0, idle_at_lock);
+            e.tick(t);
+            t += 1.0;
+        }
+        r.0.borrow_mut().app = Some(app(8, "com.apple.loginwindow", "loginwindow"));
+        e.on_signal(&sig(SignalKind::AppActivated, 8, 500.0), 500.0);
+        e.tick(501.0);
+        (visits(&e)[0].unwrap(), e.store().recent(0.0, 10).unwrap()[0].duration)
+    };
+    let (visit, page) = lock(300.0);
+    assert!((99.0..=102.0).contains(&visit) && (90.0..=102.0).contains(&page), "left at 200, locked at 500: {visit} {page}");
+    let (visit, page) = lock(0.0);
+    assert!(visit >= 399.0 && page >= 390.0, "locked by hand: {visit} {page}");
+}
+
+#[test]
+fn a_call_listened_to_in_silence_keeps_its_time_after_it_ends() {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().mic = true;
+    watch(&r, &mut e, 100.0, 1500.0);
+    r.0.borrow_mut().mic = false;
+    r.0.borrow_mut().idle = 1402.0;
+    e.tick(1502.0);
+    assert!(visits(&e)[0].unwrap() >= 1390.0, "{:?}", visits(&e));
 }
 
 #[test]
@@ -192,8 +279,8 @@ fn a_call_is_not_idle_even_without_keyboard_or_mouse() {
     r.0.borrow_mut().app = Some(safari());
     r.0.borrow_mut().window = Some(window("Meet - Weekly sync", Some("https://meet.google.com/abc"), &["Anna is presenting"]));
     e.tick(100.0);
-    // Ten minutes listening on a call: no input, but the microphone is in use.
-    r.0.borrow_mut().idle = 600.0;
+    // Over ten minutes listening on a call: no input, but the microphone is in use.
+    r.0.borrow_mut().idle = 700.0;
     r.0.borrow_mut().mic = true;
     r.0.borrow_mut().window = Some(window("Meet - Weekly sync", Some("https://meet.google.com/abc"), &["Slide 4: pricing"]));
     e.tick(102.0);

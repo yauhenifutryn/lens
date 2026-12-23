@@ -52,6 +52,8 @@ const LOADING_WAIT: f64 = 3.0;
 const LOADING_RETRY: f64 = 0.4;
 /// How many reads with twice the time a window whose walk ran out of time gets.
 const SLOW_REREADS: u32 = 3;
+/// Apps that come to the front when the screen locks or its saver starts.
+const LOCK_SCREENS: [&str; 2] = ["com.apple.loginwindow", "com.apple.ScreenSaver.Engine"];
 
 pub struct Engine<R: Reader> {
     reader: R,
@@ -74,6 +76,8 @@ pub struct Engine<R: Reader> {
     last_bundle: Option<String>,
     current: Option<Current>,
     paused_reason: Option<&'static str>,
+    /// When a call last showed the person present without any input.
+    on_call_at: f64,
     /// When the browser first reported the current page as still loading.
     loading_since: Option<f64>,
     /// The last stored read whose walk ran out of time: (bundle id, title, chars stored, re-reads
@@ -111,6 +115,7 @@ impl<R: Reader> Engine<R> {
             last_bundle: None,
             current: None,
             paused_reason: None,
+            on_call_at: f64::NEG_INFINITY,
             loading_since: None,
             slow_window: None,
             user_paused: None,
@@ -295,13 +300,24 @@ impl<R: Reader> Engine<R> {
                 // Bundle ids are metadata, never content; logging them makes skips diagnosable.
                 self.log(&format!("skip app {} ({}) trigger={}", app.bundle_id, app.pid, trigger.as_str()));
             }
-            return self.pause(why, trigger_at, trigger_at, None);
+            // A screen that locks by itself does so minutes after the person left.
+            let end = if LOCK_SCREENS.contains(&app.bundle_id.as_str()) { self.last_present(now).min(trigger_at) } else { trigger_at };
+            return self.pause(why, trigger_at, end, None);
         }
-        let idle = self.reader.idle_seconds();
-        // On a call people listen without touching anything; an active microphone means present.
-        if trigger == Trigger::Poll && idle > self.settings.idle_seconds && !self.reader.in_call() {
-            // The person left about `idle` seconds ago: dwell ends then, the event is logged now.
-            return self.pause("user idle", now, now - idle, Some(&app));
+        // Reading and watching need no input, so only a long silence means nobody is there. On a call
+        // people listen for longer than that; an active microphone means present.
+        let mut away = self.reader.idle_seconds() > self.settings.idle_seconds;
+        if away && self.reader.in_call() {
+            self.on_call_at = now;
+            away = false;
+        }
+        if away {
+            // Viewing ended with the last sign of the person; the event is logged now.
+            self.pause("user idle", now, self.last_present(now), Some(&app));
+            // A page that changes by itself (an answer being written) is still read, but is no visit.
+            if trigger == Trigger::Poll {
+                return;
+            }
         }
         let mut limits = self.settings.limits();
         let slow = self.slow_window.clone().filter(|w| w.0 == app.bundle_id && w.3 < SLOW_REREADS);
@@ -398,7 +414,11 @@ impl<R: Reader> Engine<R> {
                 return self.log(&format!("store error: {e}"));
             }
         };
-        self.paused_reason = None;
+        if away {
+            self.store.break_continuity();
+        } else {
+            self.paused_reason = None;
+        }
         self.surface_by_pid.insert(app.pid, (r.surface_id, surface.clone()));
         self.shown.insert(app.bundle_id.clone(), (now, words(&read.lines_static.join("\n"))));
         let notice = read.lines_static.iter().any(|l| crate::edits::is_sent_notice(l));
@@ -409,7 +429,7 @@ impl<R: Reader> Engine<R> {
         }
         self.confirm_seen_sends(&app.bundle_id, now);
 
-        if self.current.as_ref().map(|c| c.surface_id) != Some(r.surface_id) {
+        if !away && self.current.as_ref().map(|c| c.surface_id) != Some(r.surface_id) {
             self.close_current(trigger_at);
             let detail = json!({ "title": surface.window_title, "url": surface.url });
             if let Some(event_id) = self.event(trigger_at, "surface_enter", Some(&app), Some(r.surface_id), None, None, detail) {
@@ -442,8 +462,18 @@ impl<R: Reader> Engine<R> {
             }
     }
 
+    /// The last moment the person was known to be there: their last input, or a call.
+    fn last_present(&self, now: f64) -> f64 {
+        (now - self.reader.idle_seconds()).max(self.on_call_at)
+    }
+
     fn pause(&mut self, reason: &'static str, at: f64, dwell_end: f64, app: Option<&AppInfo>) {
         self.store.break_continuity();
+        if self.paused_reason.is_none()
+            && let Err(e) = self.store.end_viewing(dwell_end)
+        {
+            self.log(&format!("store error: {e}"));
+        }
         self.close_current(dwell_end);
         if self.paused_reason != Some(reason) {
             self.paused_reason = Some(reason);

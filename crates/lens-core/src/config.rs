@@ -20,7 +20,8 @@ pub struct CaptureSettings {
     pub max_chars: usize,
     /// Hard time budget for one tree walk, in milliseconds.
     pub walk_budget_ms: f64,
-    /// Seconds without input after which polling pauses and dwell time stops.
+    /// Seconds without input after which the person counts as gone: polling pauses and viewing time
+    /// ends at the last input. Long enough to read or watch something without touching the Mac.
     pub idle_seconds: f64,
     /// Max gap between observations that still counts as continuous viewing.
     pub continuity_gap: f64,
@@ -40,7 +41,7 @@ impl Default for CaptureSettings {
             max_nodes: 6000,
             max_chars: 60_000,
             walk_budget_ms: 800.0,
-            idle_seconds: 120.0,
+            idle_seconds: 600.0,
             continuity_gap: 10.0,
             edit_idle_gap: 30.0,
             enable_web_accessibility: true,
