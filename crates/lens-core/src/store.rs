@@ -1494,15 +1494,22 @@ impl Store {
     pub fn corrections(&self, since: f64, limit: usize) -> Result<Vec<Correction>> {
         use crate::fill::{audience, is_correction, own_part};
         let mut found: Vec<(i64, String)> = self.draft_pairs(since, f64::MAX, 1000)?.into_iter().filter(|p| p.status == "sent").map(|p| (p.edit_id, p.draft)).collect();
-        let mut st = self.conn.prepare(
-            "SELECT (SELECT e.id FROM edits e JOIN surfaces s ON s.id=e.surface_id
-                     WHERE s.bundle_id=f.bundle_id AND s.window_title=json_extract(f.detail, '$.title') AND e.outcome='cleared'
-                       AND e.updated_at BETWEEN f.at AND f.at+300 ORDER BY e.updated_at LIMIT 1),
-                    json_extract(f.detail, '$.draft')
-             FROM events f WHERE f.kind='fill' AND f.at >= ?1 AND length(json_extract(f.detail, '$.draft')) > 0 ORDER BY f.at DESC LIMIT 1000",
+        let mut fills = self.conn.prepare(
+            "SELECT at, bundle_id, coalesce(json_extract(detail, '$.title'), ''), json_extract(detail, '$.draft') FROM events
+             WHERE kind='fill' AND at >= ?1 AND length(json_extract(detail, '$.draft')) > 0 ORDER BY at DESC LIMIT 1000",
         )?;
-        let thrown = st.query_map(params![since], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>>>()?;
-        found.extend(thrown.into_iter().filter_map(|(id, d)| Some((id?, d))));
+        let mut sends = self.conn.prepare(
+            "SELECT e.id, s.window_title FROM edits e JOIN surfaces s ON s.id=e.surface_id
+             WHERE s.bundle_id=?1 AND e.outcome='cleared' AND e.updated_at BETWEEN ?2 AND ?2+300 ORDER BY e.updated_at",
+        )?;
+        // The title at the fill is the raw one: invisible marks (WhatsApp) and counts (Slack) differ.
+        let title = crate::normalize::normalize_title;
+        let rows: Vec<(f64, String, String, String)> = fills.query_map(params![since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_>>()?;
+        for (at, bundle, place, draft) in rows {
+            let next = sends.query_map(params![bundle, at], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|x| x.ok()).find(|(_, t)| title(t) == title(&place));
+            found.extend(next.map(|(id, _)| (id, draft)));
+        }
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for (id, draft) in found {

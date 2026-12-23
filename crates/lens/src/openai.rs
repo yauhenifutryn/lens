@@ -102,6 +102,9 @@ pub fn post(messages: &[Value], s: &FillSettings) -> Result<(Value, u128), Strin
             if let Some(e) = &s.reasoning_effort {
                 body["reasoning_effort"] = json!(e);
             }
+            if let Some(t) = &s.service_tier {
+                body["service_tier"] = json!(t);
+            }
             body
         })
         .map_err(|e| format!("OpenAI request failed: {e}"))?;

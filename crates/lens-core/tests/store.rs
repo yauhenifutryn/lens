@@ -885,10 +885,10 @@ fn chats_filed_under_one_app_window_are_split_by_name_once() {
 #[test]
 fn corrections_are_what_the_user_made_of_drafts_to_people() {
     let (_d, mut s) = temp_store();
-    let slack = SurfaceInfo { bundle_id: "com.tinyspeck.slackmacgap".into(), app_name: "Slack".into(), window_title: "Anna (DM)".into(), url: None, ..claude() };
+    let slack = SurfaceInfo { bundle_id: "com.tinyspeck.slackmacgap".into(), app_name: "Slack".into(), window_title: "Anna (DM) - Slack".into(), url: None, ..claude() };
     let key = "com.tinyspeck.slackmacgap|Anna (DM)|AXWindow > AXTextArea|Message";
     let fill = |at: f64, draft: &str| NewEvent { at, kind: "fill".into(), bundle_id: Some("com.tinyspeck.slackmacgap".into()), app_name: Some("Slack".into()),
-        surface_id: None, snapshot_id: None, edit_id: None, detail: serde_json::json!({ "ok": true, "title": "Anna (DM)", "field_before": "", "draft": draft }) };
+        surface_id: None, snapshot_id: None, edit_id: None, detail: serde_json::json!({ "ok": true, "title": "\u{200e}Anna (DM) - 1 new item - Slack", "field_before": "", "draft": draft }) };
     let mut send = |id: &str, pasted: &str, text: &str, at: f64| {
         let mut e = session(id, key, text, &[], Outcome::Cleared, at);
         e.started_at = at - 5.0;

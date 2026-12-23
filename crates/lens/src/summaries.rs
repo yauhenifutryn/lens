@@ -47,6 +47,7 @@ pub fn ready() -> Result<FillSettings, String> {
     }
     crate::openai::api_key(&cfg.fill)?;
     let mut s = cfg.fill;
+    s.service_tier = None; // nobody waits for a summary
     s.model = cfg.dashboard.summary_model.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| lens_core::config::SUMMARY_MODEL.into());
     Ok(s)
 }

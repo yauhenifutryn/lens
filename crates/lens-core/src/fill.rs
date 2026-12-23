@@ -22,6 +22,9 @@ pub struct FillSettings {
     /// Default "low": benchmarked 2026-12-07 at ~1.9 s with full quality vs 2.2 to 3.3 s at the model default;
     /// "none" broke the rules. null sends nothing, so the model's own default applies.
     pub reasoning_effort: Option<String>,
+    /// OpenAI "service_tier": "fast" costs twice the standard price and is quicker and steadier
+    /// (measured 2026-12-23: 1.3 s against 1.8 s); null for standard.
+    pub service_tier: Option<String>,
     /// The person's name as it appears in their chats, so drafts speak as them, never about them.
     pub user_name: Option<String>,
 }
@@ -37,6 +40,7 @@ impl Default for FillSettings {
             max_context_chars: 12_000,
             timeout_seconds: 30.0,
             reasoning_effort: Some("low".into()),
+            service_tier: Some("fast".into()),
             user_name: None,
         }
     }

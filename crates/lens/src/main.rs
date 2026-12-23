@@ -92,6 +92,9 @@ enum Cmd {
         /// With --preview: reasoning effort (none, minimal, low, medium, high) instead of the configured one
         #[arg(long)]
         effort: Option<String>,
+        /// With --preview: service tier (default, fast) instead of the configured one
+        #[arg(long)]
+        tier: Option<String>,
         /// With --preview: use this JSON file as the context instead of live activity
         #[arg(long)]
         context_file: Option<std::path::PathBuf>,
@@ -125,8 +128,11 @@ enum Cmd {
     Daemon,
 }
 
-fn fill_preview(text: &str, model: Option<String>, effort: Option<String>, context_file: Option<std::path::PathBuf>) -> ExitCode {
+fn fill_preview(text: &str, model: Option<String>, effort: Option<String>, tier: Option<String>, context_file: Option<std::path::PathBuf>) -> ExitCode {
     let mut config = match AppConfig::load_or_create(&Paths::config()) { Ok(c) => c, Err(e) => return fail(e) };
+    if tier.is_some() {
+        config.fill.service_tier = tier;
+    }
     if effort.is_some() {
         config.fill.reasoning_effort = effort;
     }
@@ -222,9 +228,9 @@ fn main() -> ExitCode {
         Cmd::Start => daemon::start(),
         Cmd::Stop => daemon::stop(),
         Cmd::Inspect { delay } => daemon::inspect(delay),
-        Cmd::Fill { delay, preview, model, effort, context_file } => match preview {
+        Cmd::Fill { delay, preview, model, effort, tier, context_file } => match preview {
             None => daemon::fill(delay),
-            Some(text) => fill_preview(&text, model, effort, context_file),
+            Some(text) => fill_preview(&text, model, effort, tier, context_file),
         },
         Cmd::Mcp => mcp::run_stdio().map(|_| ExitCode::SUCCESS).unwrap_or_else(fail),
         Cmd::Serve { port } => mcp::run_http(port, true).map(|_| ExitCode::SUCCESS).unwrap_or_else(fail),
