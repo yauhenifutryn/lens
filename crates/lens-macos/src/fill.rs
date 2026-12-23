@@ -217,6 +217,18 @@ fn head(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(24).collect()
 }
 
+/// What to do once a draft was inserted and the field read again (`after`: None when it has no value).
+#[derive(Debug, PartialEq)]
+enum Check { Landed, Unknown, Missing }
+
+fn check(before: &str, after: Option<&str>, draft: &str) -> Check {
+    match after {
+        None => Check::Unknown,
+        Some(_) if landed(before, after, draft) => Check::Landed,
+        Some(_) => Check::Missing,
+    }
+}
+
 fn landed(before: &str, after: Option<&str>, draft: &str) -> bool {
     let Some(after) = after else { return false };
     let norm = after.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -239,6 +251,13 @@ fn select_all(el: &AXUIElement) -> bool {
     err == AXError::Success
 }
 
+/// Whether to try the accessibility insert before pasting. Some apps (WhatsApp) answer that it worked
+/// and do nothing, and their empty box has no value at all: with nothing to check the insert against,
+/// paste right away. Trying both unchecked could write the draft twice.
+fn insert_first(value: Option<&str>) -> bool {
+    value.is_some()
+}
+
 /// Puts `draft` in place of the field's whole text (the user's hint): select all, then insert like
 /// typing; if the field does not end up holding exactly the draft, select all again (Cmd+A when
 /// accessibility cannot) and paste. If that fails too, the draft stays on the clipboard.
@@ -246,9 +265,9 @@ fn replace_field(st: &State, t: &Target, draft: &str, record: impl Fn(&str, bool
     if select_all(&t.element) {
         let err = unsafe { t.element.set_attribute_value(&ax::cfstr("AXSelectedText"), &CFString::from_str(draft)) };
         let after = field_value(&t.element);
-        if err == AXError::Success && after.as_deref().is_none_or(|a| same_text(a, draft)) {
+        if err == AXError::Success && after.as_deref().is_some_and(|a| same_text(a, draft)) {
             (st.log)(&format!("fill: replaced the hint with {} chars via accessibility", draft.chars().count()));
-            (st.sink)(&record("accessibility-replace", after.is_some()));
+            (st.sink)(&record("accessibility-replace", true));
             return sound("Tink");
         }
     }
@@ -269,13 +288,13 @@ fn replace_field(st: &State, t: &Target, draft: &str, record: impl Fn(&str, bool
         let ok = after.as_deref().is_some_and(|a| same_text(a, &draft));
         let mut r = rec.clone();
         r["verified"] = json!(ok);
-        // On a known failure the draft stays on the clipboard so it can be pasted by hand.
-        if (ok || after.is_none()) && NSPasteboard::generalPasteboard().changeCount() == our_change {
+        // Unless it is seen in the field, the draft stays on the clipboard so it can be pasted by hand.
+        if ok && NSPasteboard::generalPasteboard().changeCount() == our_change {
             restore_clipboard(&saved);
         }
         log(&format!("fill: pasted {} chars over the hint (verified={ok})", draft.chars().count()));
         sink(&r);
-        sound(if ok || after.is_none() { "Tink" } else { "Basso" });
+        sound(if ok { "Tink" } else if after.is_none() { "Glass" } else { "Basso" });
     });
     let _ = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.6, false, &check) };
 }
@@ -324,12 +343,14 @@ fn finish(result: Result<(String, Value), String>) {
         }
 
         // 1) Accessibility insert at the cursor (replaces a selection, like typing would).
-        let err = unsafe { t.element.set_attribute_value(&ax::cfstr("AXSelectedText"), &CFString::from_str(&draft)) };
-        let after = field_value(&t.element);
-        if err == AXError::Success && (landed(&t.field.value, after.as_deref(), &draft) || after.is_none()) {
-            (st.log)(&format!("fill: inserted {} chars via accessibility in {ms} ms", draft.chars().count()));
-            (st.sink)(&record("accessibility", after.is_some()));
-            return sound("Tink");
+        if insert_first(field_value(&t.element).as_deref()) {
+            let err = unsafe { t.element.set_attribute_value(&ax::cfstr("AXSelectedText"), &CFString::from_str(&draft)) };
+            let after = field_value(&t.element);
+            if err == AXError::Success && check(&t.field.value, after.as_deref(), &draft) == Check::Landed {
+                (st.log)(&format!("fill: inserted {} chars via accessibility in {ms} ms", draft.chars().count()));
+                (st.sink)(&record("accessibility", true));
+                return sound("Tink");
+            }
         }
 
         // 2) Clipboard paste, then restore the clipboard and check the field.
@@ -344,16 +365,17 @@ fn finish(result: Result<(String, Value), String>) {
         let rec = record("paste", false);
         let check = RcBlock::new(move |_t: NonNull<NSTimer>| {
             let after = field_value(&element);
-            let ok = landed(&before, after.as_deref(), &draft);
+            let seen = check(&before, after.as_deref(), &draft);
             let mut r = rec.clone();
-            r["verified"] = json!(ok && after.is_some());
-            // Restore only if nobody copied something else in the meantime.
-            if NSPasteboard::generalPasteboard().changeCount() == our_change {
+            r["verified"] = json!(seen == Check::Landed);
+            // Unless it is seen in the field, the draft stays on the clipboard so it can be pasted by
+            // hand. Restore only if nobody copied something else in the meantime.
+            if seen == Check::Landed && NSPasteboard::generalPasteboard().changeCount() == our_change {
                 restore_clipboard(&saved);
             }
             log(&format!("fill: pasted {} chars (verified={})", draft.chars().count(), r["verified"]));
             sink(&r);
-            sound(if ok || after.is_none() { "Tink" } else { "Basso" });
+            sound(match seen { Check::Landed => "Tink", Check::Unknown => "Glass", Check::Missing => "Basso" });
         });
         let _ = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.6, false, &check) };
     });
@@ -410,5 +432,28 @@ fn command_key(code: u16) {
             CGEventPost(0, ev);
             CFRelease(ev);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DRAFT: &str = "Thanks! First, I'd love to hear how you organized the summit.";
+
+    #[test]
+    fn a_box_with_no_value_after_the_insert_is_never_taken_for_success() {
+        // WhatsApp: the insert "succeeds", the empty box still has no value.
+        assert_eq!(check("", None, DRAFT), Check::Unknown);
+        assert!(!insert_first(None), "nothing to check against: paste, and only once");
+        assert!(insert_first(Some("")) && insert_first(Some("Hi ")));
+    }
+
+    #[test]
+    fn a_draft_seen_in_the_box_landed_and_an_unchanged_box_did_not() {
+        assert_eq!(check("", Some(DRAFT), DRAFT), Check::Landed);
+        assert_eq!(check("Hi Anna,\n", Some(&format!("Hi Anna,\n{DRAFT}")), DRAFT), Check::Landed);
+        assert_eq!(check("\n", Some("\n"), DRAFT), Check::Missing);
+        assert_eq!(check("Hi Anna,", Some("Hi Anna,"), DRAFT), Check::Missing);
     }
 }
