@@ -74,8 +74,10 @@ pub fn context(s: &FillSettings) -> Value {
         "typing": typing,
         "you_already_sent": already_sent(&base["in_front"]),
         "related_work": related_work(&base["in_front"], s.user_name.as_deref()),
-        "voice_samples": voice.0,
-        "voice_note": voice.1,
+        "voice_samples": voice["samples"],
+        "voice_note": voice["note"],
+        "voice_corrections": voice["corrections"],
+        "usual_words": voice["usual_words"],
         "background_other_windows": pages,
         "recent_surfaces": base["recent_surfaces"],
         "events": events,
@@ -123,19 +125,30 @@ fn already_sent(front: &Value) -> Vec<Value> {
     lens_core::fill::pick_sent(&rows, app, title, front["url"].as_str(), &terms, now)
 }
 
-/// For a message to people (not an AI assistant): a few of the user's real sent messages from
-/// similar places, and their voice note (see summaries::voice_note). Nothing for AI chats.
-fn voice(front: &Value) -> (Vec<String>, Option<String>) {
-    let (Some(app), Some(title)) = (front["app"].as_str(), front["title"].as_str()) else { return (vec![], None) };
+/// For a message to people (not an AI assistant): real messages the user sent in similar places
+/// (without drafts of Lens they sent unchanged: those are Lens's wording), drafts they corrected,
+/// and their voice note (see summaries::voice_note). Null for AI chats.
+fn voice(front: &Value) -> Value {
+    let (Some(app), Some(title)) = (front["app"].as_str(), front["title"].as_str()) else { return Value::Null };
     let url = front["url"].as_str();
     if lens_core::fill::audience(app, url) != "people" {
-        return (vec![], None);
+        return Value::Null;
     }
-    let Ok(store) = lens_core::store::Store::open_read_only(&lens_core::config::Paths::database()) else { return (vec![], None) };
-    let rows = store.sent_messages(lens_core::now() - 30.0 * 86400.0, 400).unwrap_or_default();
+    let Ok(store) = lens_core::store::Store::open_read_only(&lens_core::config::Paths::database()) else { return Value::Null };
+    let since = lens_core::now() - 30.0 * 86400.0;
+    let own_drafts: std::collections::HashSet<String> = store.draft_pairs(since, f64::MAX, 500).unwrap_or_default().into_iter()
+        .filter(|p| p.source == "lens" && !p.edited).map(|p| p.final_text).collect();
+    let mut rows = store.sent_messages(since, 400).unwrap_or_default();
+    rows.retain(|r| !own_drafts.contains(&r.text));
     let terms = lens_core::fill::related_terms(&lens_core::digest::clean_title(app, title), front["text"].as_str().unwrap_or(""), 8);
-    let note = store.status().ok().and_then(|st| st.meta.get("voice_note").cloned()).filter(|n| !n.trim().is_empty());
-    (lens_core::fill::voice_samples(&rows, app, title, url, &terms, 4), note)
+    let short = |t: &str| t.chars().take(400).collect::<String>();
+    let corrections: Vec<Value> = store.corrections(since, 4).unwrap_or_default().iter().map(|c| json!({ "draft": short(&c.draft), "sent": short(&c.sent) })).collect();
+    json!({
+        "samples": lens_core::fill::voice_samples(&rows, app, title, url, &terms, 8),
+        "note": store.status().ok().and_then(|st| st.meta.get("voice_note").cloned()),
+        "corrections": corrections,
+        "usual_words": lens_core::fill::usual_words(&rows, app, url),
+    })
 }
 
 /// The user's recent work (3 days) that shares names, organisations or topics with the window in

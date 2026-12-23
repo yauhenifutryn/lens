@@ -71,15 +71,18 @@ pub struct AppConfig {
 pub struct DashboardSettings {
     pub enabled: bool,
     pub port: u16,
-    /// Hour summaries in the dashboard, written by the fill's model when a day is opened. Each
+    /// Hour summaries in the dashboard, written when a day is opened. Each
     /// sends up to ~12k characters of that hour's already redacted text to OpenAI.
     pub summaries: bool,
     /// Write each finished hour's summary (and the day's) in the background, so assistants can
     /// rely on them through MCP. Off: only days opened in the window are summarized.
     pub background_summaries: bool,
-    /// Model for summaries; None uses the fill's model.
+    /// Model for summaries; None uses SUMMARY_MODEL.
     pub summary_model: Option<String>,
 }
+
+/// Summaries run every hour, so they use a small model; a fill is one short text the user waits for.
+pub const SUMMARY_MODEL: &str = "gpt-6-luna";
 
 impl Default for DashboardSettings {
     fn default() -> Self {

@@ -178,6 +178,16 @@ pub struct DraftPair {
     pub edited: bool,
 }
 
+/// A draft and the message to a person the user sent instead.
+#[derive(Debug, Clone, Serialize)]
+pub struct Correction {
+    pub at: f64,
+    pub app_name: String,
+    pub url: Option<String>,
+    pub draft: String,
+    pub sent: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EventRow {
     pub id: i64,
@@ -1476,6 +1486,35 @@ impl Store {
     pub fn edits_between(&self, from: f64, to: f64, app: Option<&str>, limit: i64) -> Result<Vec<EditRow>> {
         self.edits_where("e.updated_at >= ?1 AND e.updated_at <= ?2 AND (?3 IS NULL OR lower(s.app_name)=lower(?3))",
                          params![from, to, app], limit)
+    }
+
+    /// Drafts since `since` that the user corrected in a message to people, newest first: a draft or
+    /// pasted text they edited before sending, or a Lens draft they threw away for their own version
+    /// of the same message within five minutes.
+    pub fn corrections(&self, since: f64, limit: usize) -> Result<Vec<Correction>> {
+        use crate::fill::{audience, is_correction, own_part};
+        let mut found: Vec<(i64, String)> = self.draft_pairs(since, f64::MAX, 1000)?.into_iter().filter(|p| p.status == "sent").map(|p| (p.edit_id, p.draft)).collect();
+        let mut st = self.conn.prepare(
+            "SELECT (SELECT e.id FROM edits e JOIN surfaces s ON s.id=e.surface_id
+                     WHERE s.bundle_id=f.bundle_id AND s.window_title=json_extract(f.detail, '$.title') AND e.outcome='cleared'
+                       AND e.updated_at BETWEEN f.at AND f.at+300 ORDER BY e.updated_at LIMIT 1),
+                    json_extract(f.detail, '$.draft')
+             FROM events f WHERE f.kind='fill' AND f.at >= ?1 AND length(json_extract(f.detail, '$.draft')) > 0 ORDER BY f.at DESC LIMIT 1000",
+        )?;
+        let thrown = st.query_map(params![since], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>>>()?;
+        found.extend(thrown.into_iter().filter_map(|(id, d)| Some((id?, d))));
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (id, draft) in found {
+            let Some(e) = self.edit(id)? else { continue };
+            let sent = own_part(&e.after).to_string();
+            if audience(&e.app_name, e.url.as_deref()) == "people" && is_correction(&draft, &sent) && seen.insert((id, crate::edits::words(&draft))) {
+                out.push(Correction { at: e.updated_at, app_name: e.app_name, url: e.url, draft, sent });
+            }
+        }
+        out.sort_by(|a, b| b.at.total_cmp(&a.at));
+        out.truncate(limit);
+        Ok(out)
     }
 
     /// Drafts in `[from, to]` with what became of them, newest first (see DraftPair).

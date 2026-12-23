@@ -69,11 +69,11 @@ fn settings_defaults() {
     let s = FillSettings::default();
     assert!(s.enabled);
     assert_eq!(s.hotkey, "ctrl+option+k");
-    assert_eq!(s.model, "gpt-6-luna");
+    assert_eq!(s.model, "gpt-6.2-sol");
     assert_eq!(s.reasoning_effort.as_deref(), Some("low"), "low thinking: fastest setting that kept quality");
     let parsed: FillSettings = serde_json::from_str(r#"{"hotkey":"cmd+shift+space"}"#).unwrap();
     assert_eq!(parsed.hotkey, "cmd+shift+space");
-    assert_eq!(parsed.model, "gpt-6-luna");
+    assert_eq!(parsed.model, "gpt-6.2-sol");
 }
 
 #[test]
@@ -383,5 +383,49 @@ fn edit_ratio_counts_changed_words() {
 #[test]
 fn the_prompt_uses_voice_samples_for_tone_never_typos() {
     let system = build_messages(&field(""), &json!({}), &FillSettings::default())[0]["content"].as_str().unwrap().to_string();
-    assert!(system.contains("voice_samples") && system.contains("voice_note") && system.contains("typos"));
+    assert!(system.contains("HOW THE USER WRITES") && system.contains("typos"));
+}
+
+#[test]
+fn voice_samples_come_from_the_same_site_not_only_the_same_browser() {
+    use lens_core::fill::voice_samples;
+    let mut slack = sent("Safari", "general (Channel) - Slack", 5.0, "sure just bring the chairs");
+    slack.url = Some("https://app.slack.com/client/T1/C1".into());
+    let mut mail = sent("Safari", "Re: slot - Gmail", 500.0, "Hi Ola, I booked the slot on Friday. Best, Jenya");
+    mail.url = Some("https://mail.google.com/mail/u/0/#inbox/a".into());
+    let got = voice_samples(&[slack, mail], "Safari", "Re: offer - Gmail", Some("https://mail.google.com/mail/u/0/#inbox/b"), &[], 1);
+    assert!(got[0].starts_with("Hi Ola"), "an email sounds like the user's emails: {got:?}");
+}
+
+#[test]
+fn quoted_mail_below_a_reply_is_not_the_users_wording() {
+    use lens_core::fill::own_part;
+    assert_eq!(own_part("Works for me.\n\nBest,\nJenya\n\nOn Mon, 5 Jan 2026 at 10:20, Ola Nowak <ola@example.com> wrote:\n> Hello"), "Works for me.\n\nBest,\nJenya");
+    assert_eq!(own_part("On Tuesday I wrote: nothing"), "On Tuesday I wrote: nothing");
+}
+
+#[test]
+fn how_the_user_writes_stands_next_to_the_field_not_in_the_json() {
+    let ctx = json!({ "in_front": { "text": "x".repeat(20_000) }, "voice_samples": ["sure, bring the chairs"], "voice_note": "- short",
+        "voice_corrections": [{ "draft": "Could you kindly confirm?", "sent": "is it confirmed?" }] });
+    let user = build_messages(&field(""), &ctx, &FillSettings::default())[1]["content"].as_str().unwrap().to_string();
+    let at = |s: &str| user.find(s).unwrap_or_else(|| panic!("missing {s}"));
+    assert!(at("HOW THE USER WRITES") > at("OBSERVED CONTEXT") && at("HOW THE USER WRITES") < at("FIELD\napp:"));
+    assert!(at("is it confirmed?") > at("Could you kindly confirm?"));
+    assert!(user.contains("sure, bring the chairs") && !user.contains("voice_samples"));
+    let none = build_messages(&field(""), &json!({}), &FillSettings::default())[1]["content"].as_str().unwrap().to_string();
+    assert!(!none.contains("HOW THE USER WRITES"));
+}
+
+#[test]
+fn the_usual_length_is_measured_where_the_message_goes() {
+    use lens_core::fill::{usual_words, voice_samples};
+    let mut rows: Vec<_> = ["sure, bring the blue chairs too", "the lamp works again", "no idea, ask whoever has the keys", "lets paint it on friday then", "ok"]
+        .iter().map(|t| sent("Slack", "general", 5.0, t)).collect();
+    rows.push(sent("Mail", "Re: offer", 5.0, &"word ".repeat(120)));
+    rows.push(sent("Claude", "Lens", 5.0, &"prompt ".repeat(300)));
+    assert_eq!(usual_words(&rows, "Slack", None), Some((6, 6)), "typical and long, in words");
+    assert_eq!(usual_words(&rows, "Mail", None), None, "one message shows no habit");
+    let address = vec![sent("Slack", "general", 5.0, "Main Street 12/4, 00-001")];
+    assert!(voice_samples(&address, "Slack", "general", None, &[], 3).is_empty(), "an address or a code shows no voice");
 }

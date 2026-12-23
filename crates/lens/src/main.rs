@@ -152,6 +152,9 @@ fn fill_preview(text: &str, model: Option<String>, effort: Option<String>, conte
     if std::env::var_os("LENS_DEBUG").is_some() {
         eprintln!("in front: {} / {}", ctx["in_front"]["app"], ctx["in_front"]["title"]);
         eprintln!("already sent: {}", serde_json::to_string_pretty(&ctx["you_already_sent"]).unwrap_or_default());
+        for k in ["voice_note", "voice_samples", "voice_corrections"] {
+            eprintln!("{k}: {}", serde_json::to_string_pretty(&ctx[k]).unwrap_or_default());
+        }
     }
     match openai::draft(&field, &ctx, &config.fill) {
         Ok(d) => {

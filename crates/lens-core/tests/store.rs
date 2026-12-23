@@ -881,3 +881,36 @@ fn chats_filed_under_one_app_window_are_split_by_name_once() {
         assert_eq!(again.snapshot_id, a.snapshot_id);
     }
 }
+
+#[test]
+fn corrections_are_what_the_user_made_of_drafts_to_people() {
+    let (_d, mut s) = temp_store();
+    let slack = SurfaceInfo { bundle_id: "com.tinyspeck.slackmacgap".into(), app_name: "Slack".into(), window_title: "Anna (DM)".into(), url: None, ..claude() };
+    let key = "com.tinyspeck.slackmacgap|Anna (DM)|AXWindow > AXTextArea|Message";
+    let fill = |at: f64, draft: &str| NewEvent { at, kind: "fill".into(), bundle_id: Some("com.tinyspeck.slackmacgap".into()), app_name: Some("Slack".into()),
+        surface_id: None, snapshot_id: None, edit_id: None, detail: serde_json::json!({ "ok": true, "title": "Anna (DM)", "field_before": "", "draft": draft }) };
+    let mut send = |id: &str, pasted: &str, text: &str, at: f64| {
+        let mut e = session(id, key, text, &[], Outcome::Cleared, at);
+        e.started_at = at - 5.0;
+        e.pasted = pasted.into();
+        s.record_edit(&e, &slack, Some("AXTextArea")).unwrap();
+    };
+    // A draft pasted from another tool and corrected.
+    send("a", "Could you kindly confirm the venue booking for Thursday?", "is the venue booking confirmed for Thursday?", 1000.0);
+    // Sent as it was: nothing to learn.
+    send("b", "The invoices went out this morning.", "The invoices went out this morning.", 2000.0);
+    // A pasted link inside the user's own message is not a draft of it.
+    send("c", "https://example.com/some/long/link/to/a/page", "have a look at this one before we meet, I think the second part is what we need", 3000.0);
+    // Lens's draft was thrown away and the message written by hand.
+    send("d", "", "which caterer did you use, and what did lunch cost per person?", 4060.0);
+    // Thrown away for a message about something else.
+    send("e", "", "lunch at one?", 5060.0);
+    for (at, d) in [(4000.0, "Thanks! I'd love to hear how you handled the caterer and what lunch cost."), (5000.0, "Thanks for sharing the budget overview, looks great.")] {
+        s.log_event(&fill(at, d)).unwrap();
+    }
+    let got: Vec<(String, String)> = s.corrections(0.0, 10).unwrap().into_iter().map(|c| (c.draft, c.sent)).collect();
+    assert_eq!(got, vec![
+        ("Thanks! I'd love to hear how you handled the caterer and what lunch cost.".to_string(), "which caterer did you use, and what did lunch cost per person?".to_string()),
+        ("Could you kindly confirm the venue booking for Thursday?".to_string(), "is the venue booking confirmed for Thursday?".to_string()),
+    ]);
+}

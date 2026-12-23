@@ -47,9 +47,7 @@ pub fn ready() -> Result<FillSettings, String> {
     }
     crate::openai::api_key(&cfg.fill)?;
     let mut s = cfg.fill;
-    if let Some(m) = cfg.dashboard.summary_model.filter(|m| !m.trim().is_empty()) {
-        s.model = m;
-    }
+    s.model = cfg.dashboard.summary_model.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| lens_core::config::SUMMARY_MODEL.into());
     Ok(s)
 }
 
@@ -340,9 +338,7 @@ pub fn voice_note(force: bool) -> Result<Option<String>, String> {
         return Ok(current);
     }
     let now = lens_core::now();
-    let pairs: Vec<(String, String)> = s.draft_pairs(now - 30.0 * 86400.0, now, 500).map_err(|e| e.to_string())?.into_iter()
-        .filter(|p| p.status == "sent" && p.edited && lens_core::fill::audience(&p.app_name, p.url.as_deref()) == "people")
-        .take(40).map(|p| (p.draft, p.final_text)).collect();
+    let pairs: Vec<(String, String)> = s.corrections(now - 30.0 * 86400.0, 40).map_err(|e| e.to_string())?.into_iter().map(|c| (c.draft, c.sent)).collect();
     if pairs.len() < 3 || (!force && meta.get("voice_note_pairs").is_some_and(|n| *n == pairs.len().to_string())) {
         return Ok(current);
     }

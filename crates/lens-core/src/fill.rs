@@ -31,7 +31,7 @@ impl Default for FillSettings {
         FillSettings {
             enabled: true,
             hotkey: "ctrl+option+k".into(),
-            model: "gpt-6-luna".into(),
+            model: "gpt-6.2-sol".into(),
             key_file: "~/.config/lens/openai_api_key".into(),
             context_minutes: 5.0,
             max_context_chars: 12_000,
@@ -161,9 +161,10 @@ background: use them for facts and names, but do not make them the topic unless 
 field's text points to them. related_work is the user's recent work that shares people, organisations or topics with \
 the thread in front (yours: true means they wrote or worked on it): when replying to a person, mention that shared work \
 briefly where it fits naturally (material they prepared for them, an upcoming call; items with schedule: true hold a \
-date or time you may use). Leave unrelated work out. voice_samples are real messages the user sent to people in \
-similar places, and voice_note is how they like to write: match their tone, length, greeting and sign-off habits, \
-never their typos, and take no facts from the samples. Otherwise use what is pending in this thread or document: open questions, to-dos, plans. Then write \
+date or time you may use). Leave unrelated work out. HOW THE USER WRITES, when present, holds real messages they sent \
+to people and drafts they corrected before sending: write the way they do (openings, length, directness, sign-offs) \
+and make their corrections yourself before they have to, but never copy their typos and take no facts from there. \
+Otherwise use what is pending in this thread or document: open questions, to-dos, plans. Then write \
 your best guess as a complete, specific draft in their voice, even when they have typed nothing yet.\n\
 Rules:\n\
 - Use only facts present in the context; never invent names, numbers, dates, prices or facts.\n\
@@ -190,9 +191,16 @@ uses them). Make it as long as this place needs: a quick chat reply is one or tw
 messages there; an email, a document section, a detailed answer or a prompt to an AI assistant can be several \
 paragraphs when the context or the user's hint calls for it. Never pad, and never turn a quick reply into a long \
 prompt or a list. No em dashes.\n\
+- Write it as a person typing to someone they know, not as an assistant. Start with the point. Leave out polite filler \
+that says nothing: thanks for nothing in particular, saying you would love to hear or look forward to something, \
+announcing or summing up what the message does, offering to talk more later.\n\
+- Be concrete. Ask the exact thing the user needs to know (who, how much, which one, what happened) instead of asking \
+how something went in general, and name the people, things and dates the context gives.\n\
 - Text the user typed in the field before asking is their hint and the strongest signal of what they want: the start \
 of the message, a few keywords, notes, or an instruction to you (for example 'reply yes but ask for Friday' or \
-'longer, mention the budget'), in any language. Follow it. If the field holds a draft followed by such an \
+'longer, mention the budget'), in any language. Follow it, and work out from the thread who does what: a note to remind or ask is about the people \
+there, not a request to you. Say everything the hint says, each point of it, and stop there: no extra offers, questions or reasons beyond it. \
+If the field holds a draft followed by such an \
 instruction (shorter, more formal, add something, translate), return the draft rewritten that way.\n\
 Return only the text to insert: no quotes, no preamble, no explanation.";
 
@@ -205,19 +213,22 @@ pub fn build_messages(field: &FieldTarget, context: &Value, s: &FillSettings) ->
     // The user's sent messages get their own block next to the field instead of sitting in the JSON.
     let mut rest = context.clone();
     if let Some(o) = rest.as_object_mut() {
-        o.remove("you_already_sent");
+        for k in ["you_already_sent", "voice_samples", "voice_note", "voice_corrections", "usual_words"] {
+            o.remove(k);
+        }
     }
     let ctx = fit_context(&rest, s.max_context_chars);
     let sent = sent_block(context);
     // The field and the instruction go last: models follow the end of the prompt most closely.
     let user = format!(
-        "{}OBSERVED CONTEXT (JSON, most recent activity):\n{}\n\n{}FIELD\napp: {}\nwindow: {}\nurl: {}\nfield: {} ({})\n\n\
+        "{}OBSERVED CONTEXT (JSON, most recent activity):\n{}\n\n{}{}FIELD\napp: {}\nwindow: {}\nurl: {}\nfield: {} ({})\n\n\
          CURRENT FIELD TEXT (cursor at end):\n<<<{}>>>\n\n{}",
         match s.user_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
             Some(n) => format!("The user is {n}. Write as them; never mention them in the third person.\n\n"),
             None => String::new(),
         },
         ctx,
+        voice_block(context),
         sent,
         field.app_name,
         field.window_title,
@@ -469,6 +480,27 @@ WhatsApp this morning: the room is booked for the 23rd'), not a copy of the whol
     out
 }
 
+/// How the user writes to people, from their own messages and corrections; empty when unknown.
+fn voice_block(ctx: &Value) -> String {
+    let mut out = String::new();
+    if let Some(n) = ctx["voice_note"].as_str().filter(|n| !n.trim().is_empty()) {
+        out += &format!("In short:\n{}\n", n.trim());
+    }
+    if let (Some(mid), Some(long)) = (ctx["usual_words"][0].as_u64(), ctx["usual_words"][1].as_u64()) {
+        out += &format!("Their messages here usually have about {mid} words, and rarely over {long}. Go longer only when the reply cannot be given in fewer.\n");
+    }
+    let samples: Vec<&str> = ctx["voice_samples"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !samples.is_empty() {
+        out += &format!("Messages they sent, most similar place first:\n{}\n", samples.iter().map(|s| format!("- \"{s}\"")).collect::<Vec<_>>().join("\n"));
+    }
+    let fixes: Vec<String> = ctx["voice_corrections"].as_array().into_iter().flatten()
+        .filter_map(|c| Some(format!("- draft: \"{}\"\n  they sent: \"{}\"", c["draft"].as_str()?, c["sent"].as_str()?))).collect();
+    if !fixes.is_empty() {
+        out += &format!("Drafts written for them, and what they sent instead:\n{}\n", fixes.join("\n"));
+    }
+    if out.is_empty() { out } else { format!("HOW THE USER WRITES (style only, no facts):\n{out}\n") }
+}
+
 /// The follow-up message that asks the model again: for an empty field or a hint, when its draft is
 /// empty (gpt-6-luna sometimes answers ""), or when it repeats a message the user already sent.
 pub fn retry_note(draft: &str, sent: &[String], field_text: &str) -> Option<&'static str> {
@@ -541,7 +573,7 @@ pub fn is_repeat(draft: &str, sent: &[String]) -> bool {
 /// others. Keys not listed are kept whole (they are small: the time, ids).
 const SECTION_WEIGHTS: &[(&str, f64)] = &[
     ("in_front", 0.40), ("related_work", 0.18), ("background_other_windows", 0.14), ("typing", 0.10),
-    ("events", 0.08), ("recent_surfaces", 0.05), ("related_memory", 0.05), ("voice_samples", 0.06),
+    ("events", 0.08), ("recent_surfaces", 0.05), ("related_memory", 0.05),
 ];
 
 /// The context as JSON in about `max` characters, each section within its share (see
@@ -716,18 +748,48 @@ pub fn audience(app: &str, url: Option<&str>) -> &'static str {
     if AI.iter().any(|a| app.contains(a) || host.contains(a)) || host.starts_with("chat.") { "assistant" } else { "people" }
 }
 
+/// The user's own part of a message: a mail reply without the mail quoted below it.
+pub fn own_part(text: &str) -> &str {
+    use std::sync::OnceLock;
+    static QUOTE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = QUOTE.get_or_init(|| regex::Regex::new(r"\n\s*On [^\n]{8,200}(\n[^\n]{0,120})?wrote:").unwrap());
+    text[..re.find(text).map_or(text.len(), |m| m.start())].trim()
+}
+
+/// Whether `sent` is the user's own version of `draft`: changed, but still the same message. A
+/// snippet pasted into a message of their own, or a draft dropped for another topic, is not.
+pub fn is_correction(draft: &str, sent: &str) -> bool {
+    let (d, s) = (plain(draft), plain(sent));
+    let big = |t: &str| t.split(' ').filter(|w| w.chars().count() >= 4).map(str::to_string).collect::<std::collections::HashSet<_>>();
+    d != s && d.split(' ').count() >= 4 && big(&d).intersection(&big(&s)).count() >= 2
+}
+
+/// Sent in the same app and, for a web page, on the same site.
+fn same_site(r: &SentMessage, app: &str, url: Option<&str>) -> bool {
+    let site = |u: Option<&str>| u.filter(|u| is_web(Some(u))).and_then(crate::visits::domain);
+    r.app == app && site(r.url.as_deref()) == site(url)
+}
+
+/// How many words the user's messages have in this app or site: the middle one, and the length
+/// four in five stay under. None with fewer than 5 messages there.
+pub fn usual_words(rows: &[SentMessage], app: &str, url: Option<&str>) -> Option<(usize, usize)> {
+    let mut n: Vec<usize> = rows.iter().filter(|r| same_site(r, app, url)).map(|r| own_part(&r.text).split_whitespace().count()).filter(|n| *n > 0).collect();
+    n.sort_unstable();
+    (n.len() >= 5).then(|| (n[n.len() / 2], n[(n.len() * 4).div_ceil(5) - 1]))
+}
+
 /// Up to `n` messages the user sent to people (never to AI assistants) that show how they write in a
-/// place like this one: the same conversation first, then the same app, then shared names and
-/// topics; four words at least, each once.
+/// place like this one: the same conversation first, then the same app (for a web page, the same
+/// site), then shared names and topics; three words at least, each once.
 pub fn voice_samples(rows: &[SentMessage], app: &str, title: &str, url: Option<&str>, terms: &[String], n: usize) -> Vec<String> {
     let stems = crate::visits::query_stems(&terms.join(" "));
     let mut scored: Vec<(i32, f64, String)> = rows.iter()
-        .filter(|r| audience(&r.app, r.url.as_deref()) == "people" && r.text.split_whitespace().count() >= 4)
+        .filter(|r| audience(&r.app, r.url.as_deref()) == "people" && r.text.split_whitespace().filter(|w| w.chars().any(char::is_alphabetic)).count() >= 3)
         .map(|r| {
             let words: Vec<String> = crate::visits::fold(&format!("{} {}", r.title, r.text)).split(|c: char| !c.is_alphanumeric()).map(str::to_string).collect();
             let shared = stems.iter().filter(|(st, p)| words.iter().any(|w| if *p { w.starts_with(st.as_str()) } else { w == st })).count().min(3) as i32;
-            let score = i32::from(same_conversation(&r.app, &r.title, r.url.as_deref(), app, title, url)) * 6 + i32::from(r.app == app) * 2 + shared;
-            (score, r.at, clip(r.text.trim(), 400))
+            let score = i32::from(same_conversation(&r.app, &r.title, r.url.as_deref(), app, title, url)) * 6 + i32::from(same_site(r, app, url)) * 4 + shared;
+            (score, r.at, clip(own_part(&r.text), 300))
         }).collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
     let mut seen = std::collections::HashSet::new();
