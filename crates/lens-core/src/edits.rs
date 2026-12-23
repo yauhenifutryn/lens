@@ -169,6 +169,11 @@ impl EditSession {
     pub fn net_hunk(&self) -> Option<Hunk> {
         hunk(&self.before, &self.after)
     }
+
+    /// Whether at least half of the text arrived in one step rather than being typed.
+    pub fn mostly_inserted(&self) -> bool {
+        !self.pasted.is_empty() && self.pasted.chars().count() * 2 >= self.after.chars().count() && words(&self.after).split(' ').count() >= 3
+    }
 }
 
 /// Deleted text is kept exactly up to this many bytes per session.

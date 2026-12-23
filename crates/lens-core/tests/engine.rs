@@ -993,3 +993,58 @@ fn a_long_message_the_chat_shows_cut_short_still_counts_as_sent() {
     let opening = (0..30).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
     assert!(first_message(&text, &opening).is_empty());
 }
+
+const PASTED: &str = "Post this as a reply in the thread rather than editing the message";
+
+/// `text` arrives in the box (typed word by word or in one block), sits there for 6 s and the box
+/// empties at 118. `then` is what is in front from 119 on. Returns what counts as sent.
+fn emptied_after(text: &str, typed: bool, then: impl Fn(&FakeReader)) -> Vec<String> {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(chatgpt());
+    r.0.borrow_mut().window = Some(chat(&["You said: hello", "Hi, how can I help"], ""));
+    e.on_signal(&sig(SignalKind::AppActivated, 5, 100.0), 100.0);
+    e.tick(100.2);
+    let words: Vec<&str> = text.split(' ').collect();
+    let steps: Vec<String> = if typed { (1..=words.len()).map(|n| words[..n].join(" ")).collect() } else { vec![text.to_string()] };
+    let steps: Vec<(f64, &str)> = steps.iter().enumerate().map(|(i, s)| (111.0 + i as f64 * 0.05, s.as_str())).collect();
+    type_into(&mut e, &r, composer(), &steps);
+    r.0.borrow_mut().field.as_mut().unwrap().value = "\n".into();
+    e.on_signal(&sig(SignalKind::ValueChanged, 5, 118.0), 118.0);
+    then(&r);
+    let mut t = 119.0;
+    while t < 400.0 {
+        e.tick(t);
+        t += 1.0;
+    }
+    assert!(e.store().recent_edits(0.0, 10).unwrap().iter().any(|x| x.after == text), "the text itself is always kept");
+    sent_texts(&e)
+}
+
+#[test]
+fn a_pasted_draft_that_is_deleted_is_not_a_send() {
+    assert!(emptied_after(PASTED, false, |_| {}).is_empty(), "the same chat was read again without it");
+}
+
+#[test]
+fn a_pasted_or_dictated_message_the_chat_shows_is_a_send() {
+    let shown = |r: &FakeReader| r.0.borrow_mut().window = Some(chat(&["You said: hello", "Hi, how can I help", PASTED], ""));
+    assert_eq!(emptied_after(PASTED, false, shown), vec![PASTED.to_string()]);
+}
+
+#[test]
+fn a_pasted_message_whose_chat_is_not_read_again_still_counts_as_sent() {
+    let other_app = |r: &FakeReader| {
+        r.0.borrow_mut().app = Some(notes());
+        r.0.borrow_mut().window = Some(window("Plan", None, &["something else"]));
+    };
+    assert_eq!(emptied_after(PASTED, false, other_app), vec![PASTED.to_string()]);
+    let other_chat = |r: &FakeReader| r.0.borrow_mut().window = Some(window("Trip ideas", Some("app://-/index.html"), &["Trip ideas", "Where to go in May"]));
+    assert_eq!(emptied_after(PASTED, false, other_chat), vec![PASTED.to_string()]);
+    let cut_short = |r: &FakeReader| r.0.borrow_mut().window.as_mut().unwrap().timed_out = true;
+    assert_eq!(emptied_after(PASTED, false, cut_short), vec![PASTED.to_string()]);
+}
+
+#[test]
+fn a_typed_message_counts_as_sent_even_when_the_chat_does_not_show_it() {
+    assert_eq!(emptied_after(PASTED, true, |_| {}), vec![PASTED.to_string()]);
+}

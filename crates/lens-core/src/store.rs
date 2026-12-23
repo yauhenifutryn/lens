@@ -1022,6 +1022,16 @@ impl Store {
         Ok(())
     }
 
+    /// The emptied box turned out to be a discarded draft. False when the row is no longer a send
+    /// (a later one replaced it).
+    pub fn take_back_send(&self, edit_id: i64) -> Result<bool> {
+        let n = self.conn.execute("UPDATE edits SET outcome='blurred' WHERE id=?1 AND outcome='cleared'", [edit_id])?;
+        if n > 0 {
+            self.conn.execute("UPDATE events SET detail=json_set(detail, '$.outcome', 'blurred') WHERE edit_id=?1 AND kind='typing_end'", [edit_id])?;
+        }
+        Ok(n > 0)
+    }
+
     /// A typing session found to be sent after its typing_end was logged: the event says so too.
     pub fn mark_sent(&self, edit_id: i64) -> Result<()> {
         self.conn.execute(MARK_SENT, [edit_id])?;

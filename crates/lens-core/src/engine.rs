@@ -39,6 +39,8 @@ struct SessionMeta {
 
 /// How long after typing stops a message may still show up in the conversation as sent.
 const SEEN_SENT_WINDOW: f64 = 180.0;
+/// A sent message is on screen this long after its box emptied.
+const SENT_SHOWS_S: f64 = 3.0;
 
 /// Lowercase words only, for comparing typed text with what a window shows.
 use crate::edits::words;
@@ -66,6 +68,8 @@ pub struct Engine<R: Reader> {
     shown: HashMap<String, (f64, String)>,
     /// Sessions that ended without a visible clear, waiting to be seen in the conversation.
     unconfirmed: Vec<(EditSession, SessionMeta)>,
+    /// Inserted drafts counted as sent when their box emptied, until the conversation is read again.
+    doubted: Vec<(EditSession, SessionMeta, i64)>,
     /// Per app: whether the last read showed a "Message sent" line, and when one last appeared.
     notice_shown: HashMap<String, bool>,
     notice_at: HashMap<String, f64>,
@@ -106,6 +110,7 @@ impl<R: Reader> Engine<R> {
             edits: EditTracker::new(config.capture.edit_idle_gap),
             shown: HashMap::new(),
             unconfirmed: Vec::new(),
+            doubted: Vec::new(),
             notice_shown: HashMap::new(),
             notice_at: HashMap::new(),
             settings: config.capture,
@@ -427,6 +432,9 @@ impl<R: Reader> Engine<R> {
         } else if !notice {
             self.notice_shown.insert(app.bundle_id.clone(), false);
         }
+        if !read.timed_out {
+            self.take_back_unseen(r.surface_id, &app.bundle_id, now);
+        }
         self.confirm_seen_sends(&app.bundle_id, now);
 
         if !away && self.current.as_ref().map(|c| c.surface_id) != Some(r.surface_id) {
@@ -667,6 +675,12 @@ impl<R: Reader> Engine<R> {
             if self.last_focus_key.as_deref() == Some(s.field_key.as_str()) && s.outcome != crate::edits::Outcome::Cleared {
                 self.last_focus_key = None;
             }
+            if s.outcome == crate::edits::Outcome::Cleared && s.mostly_inserted() && is_message_box(&s, &meta)
+                && !shows_message(&meta.shown_at_start, &words(&s.after))
+            {
+                self.doubted.push((s, meta, edit_id));
+                continue;
+            }
             // No clear was seen (a replaced composer, a missed read): it may still show up as sent.
             if s.outcome != crate::edits::Outcome::Cleared && is_message_box(&s, &meta) && words(&s.after).split(' ').count() >= 3 {
                 let bundle = meta.surface.bundle_id.clone();
@@ -674,6 +688,32 @@ impl<R: Reader> Engine<R> {
                 if let Some(&(at, _)) = self.shown.get(&bundle) {
                     self.confirm_seen_sends(&bundle, at);
                 }
+            }
+        }
+    }
+
+    /// A written draft (a fill, another assistant's text, dictation) is as easily thrown away as sent,
+    /// and both empty the box at once. When the same place, read again in full, does not show the text,
+    /// it was not sent after all; it may still turn up later, like any other unconfirmed typing.
+    fn take_back_unseen(&mut self, surface_id: i64, bundle: &str, now: f64) {
+        let Some((_, shown)) = self.shown.get(bundle).cloned() else { return };
+        for (mut s, meta, edit_id) in std::mem::take(&mut self.doubted) {
+            let age = now - s.updated_at;
+            if age > SEEN_SENT_WINDOW || (meta.surface.bundle_id == bundle && shows_message(&shown, &words(&s.after))) {
+                continue;
+            }
+            if meta.surface_id != surface_id || age < SENT_SHOWS_S {
+                self.doubted.push((s, meta, edit_id));
+                continue;
+            }
+            match self.store.take_back_send(edit_id) {
+                Ok(true) => {
+                    self.count("typing draft discarded");
+                    s.outcome = crate::edits::Outcome::Blurred;
+                    self.unconfirmed.push((s, meta));
+                }
+                Ok(false) => {}
+                Err(e) => self.log(&format!("edit store error: {e}")),
             }
         }
     }
