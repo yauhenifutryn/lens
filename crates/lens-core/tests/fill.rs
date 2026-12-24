@@ -308,7 +308,7 @@ fn a_long_thread_in_front_does_not_crowd_out_related_work() {
 fn related_work_ranks_the_users_own_work_on_shared_names_first() {
     use lens_core::fill::{rank_related, RelatedCandidate};
     let c = |title: &str, text: &str, typed: bool, worked_on: bool| RelatedCandidate {
-        app: "Claude".into(), title: title.into(), url: None, at: 100.0, text: text.into(), typed, worked_on };
+        id: 0, app: "Claude".into(), title: title.into(), url: None, at: 100.0, text: text.into(), typed, worked_on };
     let terms: Vec<String> = ["ryan", "viktor", "position", "interview"].iter().map(|t| t.to_string()).collect();
     let got = rank_related(vec![
         c("News", "viktor posted a new position on the careers page", false, false),
@@ -428,4 +428,65 @@ fn the_usual_length_is_measured_where_the_message_goes() {
     assert_eq!(usual_words(&rows, "Mail", None), None, "one message shows no habit");
     let address = vec![sent("Slack", "general", 5.0, "Main Street 12/4, 00-001")];
     assert!(voice_samples(&address, "Slack", "general", None, &[], 3).is_empty(), "an address or a code shows no voice");
+}
+
+#[test]
+fn the_words_of_the_newest_message_are_looked_up() {
+    use lens_core::fill::newest_words;
+    let chat = format!("{}Kim Berg\n2:51 PM\nHello!\nKim Berg\n2:57 PM\nWhich plumber did you call last winter? The same leak is back.", "older talk about holidays\n".repeat(60));
+    let w = newest_words(&chat, "ask kim about the garage", 60);
+    for x in ["plumber", "winter", "leak", "garage"] {
+        assert!(w.contains(&x.to_string()), "{x}: {w:?}");
+    }
+    for x in ["the", "which", "berg", "holidays"] {
+        assert!(!w.contains(&x.to_string()), "{x} is not what the message asks about: {w:?}");
+    }
+    let long = format!("{} The invoice for the greenhouse is missing.", "Words before it. ".repeat(100));
+    assert_eq!(newest_words(&long, "", 34), vec!["missing", "greenhouse"], "the end of a long message, whole words only");
+}
+
+#[test]
+fn only_pages_that_match_the_newest_message_about_as_well_as_the_best_are_looked_up() {
+    use lens_core::fill::pick_looked_up;
+    // (page, rank): lower ranks match better; the page in front is left out by the caller.
+    let hits = vec![(1, "Mail", "Leak repair", -8.0), (2, "Mail", "Leak repair", -7.5), (3, "Slack", "random", -4.5), (4, "Safari", "News", -2.0)];
+    let got = pick_looked_up(&hits, |h| (h.1.to_string(), h.2.to_string()), |h| h.3, 4);
+    assert_eq!(got.iter().map(|h| h.0).collect::<Vec<_>>(), vec![1, 3], "one per page, none far below the best");
+}
+
+#[test]
+fn room_left_by_short_sections_goes_to_the_related_pages() {
+    use lens_core::fill::room;
+    let small = json!({ "now": "x", "in_front": { "text": "short" }, "typing": [], "events": [], "you_already_sent": ["y".repeat(9000)] });
+    let big = json!({ "now": "x", "in_front": { "text": "long ".repeat(3000) }, "typing": [], "background_other_windows": [{ "text": "z".repeat(9000) }] });
+    let open = ["related_work", "looked_up"];
+    let (a, b) = (room(&small, "related_work", &open, 12_000), room(&big, "related_work", &open, 12_000));
+    assert!(a > 5000 && a < 9000, "what was sent has its own block and takes no room here: {a}");
+    assert!((1500..4000).contains(&b), "{b}");
+}
+
+#[test]
+fn a_page_cut_to_fit_keeps_its_newest_end() {
+    let page: String = (0..400).map(|i| format!("line {i} of the channel\n")).collect::<String>() + "the newest line";
+    let ctx = json!({ "in_front": { "text": "f ".repeat(6000) }, "background_other_windows": [{ "app": "Slack", "title": "general", "text": page }] });
+    let user = build_messages(&field(""), &ctx, &FillSettings { max_context_chars: 6000, ..FillSettings::default() })[1]["content"].as_str().unwrap().to_string();
+    assert!(user.contains("the newest line"));
+}
+
+#[test]
+fn the_prompt_treats_a_denial_as_a_fact() {
+    let system = build_messages(&field(""), &json!({}), &FillSettings::default())[0]["content"].as_str().unwrap().to_string();
+    assert!(system.contains("A denial is a fact too"));
+    assert!(system.contains("looked_up") && system.contains("earlier_on_page"));
+}
+
+#[test]
+fn a_draft_that_drops_the_start_the_user_typed_is_asked_for_again() {
+    use lens_core::fill::retry_note;
+    let start = "Hi both,\n\nThanks for coming. What we agreed:\n\n1. Kim orders the pump by Friday.\n2. ";
+    let note = |draft: &str| retry_note(draft, &[], start);
+    assert!(note("Lee clears the cellar.\n3. We meet again on Monday.").is_some_and(|n| n.contains("word for word")), "it replaces the field, so the start would be gone");
+    assert_eq!(note("Hi both,\n\nThanks for coming. What we agreed:\n\n1. Kim orders the pump by Friday.\n2. Lee clears the cellar."), None);
+    assert_eq!(note("Hi both, thanks for coming. Kim orders the pump by Friday, and Lee clears the cellar."), None, "rewritten, as an instruction can ask");
+    assert_eq!(retry_note("Sure, Friday works. Shall we say ten?", &[], "yes friday, ask what time"), None, "a hint is not a start");
 }

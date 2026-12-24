@@ -29,6 +29,7 @@ fn input_on(text: &str, surface: SurfaceInfo, focused_value: &str) -> SnapshotIn
         trigger_at: 0.0,
         capture_ms: 5.0,
         redactions: 0,
+        typed: vec![],
     }
 }
 
@@ -913,4 +914,23 @@ fn corrections_are_what_the_user_made_of_drafts_to_people() {
         ("Thanks! I'd love to hear how you handled the caterer and what lunch cost.".to_string(), "which caterer did you use, and what did lunch cost per person?".to_string()),
         ("Could you kindly confirm the venue booking for Thursday?".to_string(), "is the venue booking confirmed for Thursday?".to_string()),
     ]);
+}
+
+#[test]
+fn a_message_scrolled_away_keeps_the_name_of_who_wrote_it() {
+    let (_d, mut s) = temp_store();
+    let chat = |msgs: &[(&str, &str, &str)]| {
+        let mut l = vec!["Team chat".to_string(), "Channels".into(), "Search the team".into()];
+        l.extend(msgs.iter().flat_map(|(who, at, text)| [who.to_string(), at.to_string(), text.to_string()]));
+        l.join("\n")
+    };
+    let all = [("Kim Berg", "9:01 AM", "The pump is paid for"), ("Lee Park", "9:05 AM", "Great, I will tell them"), ("Kim Berg", "9:09 AM", "Can you also book the van?"),
+        ("Lee Park", "9:12 AM", "The van is booked now"), ("Kim Berg", "9:15 AM", "Perfect, see you there"), ("Lee Park", "9:20 AM", "On my way to you")];
+    let page = || surface("general - Chat", None, "com.example.chat");
+    s.record_snapshot(&input_on(&chat(&all[..5]), page(), ""), 100.0).unwrap();
+    s.record_snapshot(&input_on(&chat(&all[1..]), page(), ""), 105.0).unwrap();
+    let id = s.record_snapshot(&input_on(&chat(&all[2..]), page(), ""), 110.0).unwrap().snapshot_id;
+    let text = s.snapshot(id).unwrap().unwrap().text;
+    assert!(text.starts_with("Kim Berg\n9:01 AM\nThe pump is paid for\nLee Park\n9:05 AM\nGreat, I will tell them\n"), "{text}");
+    assert_eq!(text.matches("The pump is paid for").count(), 1);
 }

@@ -1048,3 +1048,70 @@ fn a_pasted_message_whose_chat_is_not_read_again_still_counts_as_sent() {
 fn a_typed_message_counts_as_sent_even_when_the_chat_does_not_show_it() {
     assert_eq!(emptied_after(PASTED, true, |_| {}), vec![PASTED.to_string()]);
 }
+
+/// A chat window: its messages, and what is typed in its message box.
+fn chat_with_box(messages: &[&str], typed: &str) -> WindowRead {
+    let shown: Vec<String> = ["Team chat", "Channels", "Messages"].iter().chain(messages).map(|s| s.to_string()).collect();
+    let mut lines = shown.clone();
+    lines.extend((!typed.is_empty()).then(|| typed.to_string()));
+    WindowRead { title: "Alex - Chat".into(), lines_without_focused: shown.clone(), lines_static: shown, lines, focused: Some(composer()), ..Default::default() }
+}
+
+fn front_text_after(steps: &[(f64, WindowRead)]) -> String {
+    let (_d, r, mut e) = setup();
+    r.0.borrow_mut().app = Some(notes());
+    for (at, w) in steps {
+        r.0.borrow_mut().window = Some(w.clone());
+        e.on_signal(&sig(SignalKind::AppActivated, 2, *at), *at);
+        e.tick(at + 0.2);
+    }
+    let rows = e.store().recent(0.0, 10).unwrap();
+    rows[0].text.clone()
+}
+
+#[test]
+fn a_message_deleted_from_its_box_does_not_stay_in_the_window_text() {
+    let draft = "Why did you tell them it was ready when it was not?";
+    let text = front_text_after(&[
+        (100.0, chat_with_box(&["Alex: the parcel is on its way"], draft)),
+        (105.0, chat_with_box(&["Alex: the parcel is on its way"], "")),
+        (110.0, chat_with_box(&["Alex: the parcel is on its way", "Me: can you call them today?"], "")),
+    ]);
+    assert!(!text.contains(draft), "deleted, never sent: {text}");
+    // Written over by other text, hours later, on the same page.
+    let text = front_text_after(&[
+        (100.0, chat_with_box(&["Alex: the parcel is on its way"], draft)),
+        (9000.0, chat_with_box(&["Alex: the parcel is on its way"], "Can you call them?")),
+    ]);
+    assert!(!text.contains(draft) && text.contains("Can you call them?"), "{text}");
+}
+
+#[test]
+fn a_sent_message_and_messages_scrolled_away_stay_in_the_window_text() {
+    let (old, sent) = ("Alex: the parcel is on its way", "Can you call them today please?");
+    let more = ["Alex: sure, after lunch then", "Alex: they said it left on Monday", "Alex: it should be here tomorrow", "Alex: I will let you know"];
+    let mut last = vec![sent];
+    last.extend(more);
+    let text = front_text_after(&[
+        (100.0, chat_with_box(&[old], sent)),
+        (103.0, chat_with_box(&[old, sent], "")),
+        (106.0, chat_with_box(&[old, sent, more[0], more[1], more[2], more[3]], "")),
+        (109.0, chat_with_box(&last, "")),
+        (112.0, chat_with_box(&more, "")),
+    ]);
+    assert!(text.contains(old) && text.contains(sent), "{text}");
+}
+
+#[test]
+fn a_long_document_keeps_the_lines_scrolled_out_of_its_editor() {
+    // A document editor is one big editable field that shows only the lines on screen.
+    let para = |i: usize| format!("Paragraph {i} of the report says something about region {i} and goes on for a while so that it fills a line of the page.");
+    let doc = |from: usize, to: usize| {
+        let shown: Vec<String> = ["Report", "File", "Edit"].iter().map(|s| s.to_string()).collect();
+        let mut lines = shown.clone();
+        lines.extend((from..to).map(para));
+        WindowRead { title: "Report".into(), lines_without_focused: shown.clone(), lines_static: shown, lines, focused: Some(composer()), ..Default::default() }
+    };
+    let text = front_text_after(&[(100.0, doc(0, 30)), (104.0, doc(8, 38))]);
+    assert!(text.contains(&para(0)) && text.contains(&para(37)), "{text}");
+}

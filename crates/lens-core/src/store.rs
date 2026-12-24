@@ -14,7 +14,7 @@ use crate::privacy::SurfaceInfo;
 use crate::sighting::{SightingStats, SightingTracker};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
@@ -38,6 +38,9 @@ pub struct SnapshotInput {
     /// Time spent reading the accessibility tree.
     pub capture_ms: f64,
     pub redactions: i64,
+    /// The lines of `text` that sit in a message box (empty for a long document): gone from the box,
+    /// they were deleted or sent, not scrolled away.
+    pub typed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -358,6 +361,8 @@ pub struct Store {
     /// The surface of the last snapshot: (id, bundle id, url, when). A URL whose query only
     /// evolved from it within the continuity gap stays on that surface.
     last_surface: Option<(i64, String, String, f64)>,
+    /// Per snapshot, the lines of its stored text that sat in a message box (see SnapshotInput::typed).
+    typed: HashMap<i64, Vec<String>>,
 }
 
 const SCHEMA: &str = r#"
@@ -509,7 +514,7 @@ impl Store {
         if has_pasted == 0 {
             conn.execute_batch("ALTER TABLE edits ADD COLUMN pasted TEXT NOT NULL DEFAULT ''")?;
         }
-        let store = Store { conn, tracker: SightingTracker::new(10.0), last_surface: None };
+        let store = Store { conn, tracker: SightingTracker::new(10.0), last_surface: None, typed: HashMap::new() };
         store.rebuild_old_index()?;
         store.repair_newline_sends()?;
         Ok(store)
@@ -1052,7 +1057,7 @@ impl Store {
     pub fn open_read_only(path: &Path) -> Result<Store> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         conn.busy_timeout(std::time::Duration::from_secs(3))?;
-        Ok(Store { conn, tracker: SightingTracker::new(10.0), last_surface: None })
+        Ok(Store { conn, tracker: SightingTracker::new(10.0), last_surface: None, typed: HashMap::new() })
     }
 
     pub fn set_continuity_gap(&mut self, seconds: f64) {
@@ -1103,6 +1108,7 @@ impl Store {
     /// Stores a snapshot, or updates the existing one when the same content was already seen on this surface.
     pub fn record_snapshot(&mut self, c: &SnapshotInput, now: f64) -> Result<RecordResult> {
         let tx = self.conn.transaction()?;
+        let typed = &mut self.typed;
         let surface_id = Self::upsert_surface(&tx, &c.surface, now, &mut self.last_surface, self.tracker.max_gap)?;
         let existing: Option<(i64, f64, f64, f64, i64, String)> = tx
             .query_row(
@@ -1116,7 +1122,7 @@ impl Store {
         // A focused field that is the whole window (a terminal) keeps one stable hash for good. When
         // its row is full, that row is closed under its own hash and the screen starts a new one.
         let existing = match existing {
-            Some((id, .., text)) if c.text.chars().count() <= MERGED_MAX / 2 && Self::merged_text(&text, &c.text).is_none() => {
+            Some((id, .., text)) if c.text.chars().count() <= MERGED_MAX / 2 && Self::merged_text(&text, &c.text, typed.get(&id)).is_none() => {
                 tx.execute("UPDATE snapshots SET stable_hash=stable_hash || '#' || id WHERE id=?1", [id])?;
                 None
             }
@@ -1125,7 +1131,7 @@ impl Store {
         let result = if let Some((id, first, last, dur, n, text)) = existing {
             let prior = SightingStats { first_seen: first, last_seen: last, duration: dur, sightings: n };
             let stats = self.tracker.observe(&key, Some(prior), now);
-            let merged = Self::merged_text(&text, &c.text).unwrap_or_else(|| c.text.clone());
+            let merged = Self::merged_text(&text, &c.text, typed.get(&id)).unwrap_or_else(|| c.text.clone());
             let text_changed = text != merged;
             if text_changed {
                 tx.execute(
@@ -1146,7 +1152,7 @@ impl Store {
         } else if let Some((id, first, last, dur, n, old_hash, merged)) = Self::evolving(&tx, surface_id, &c.text, now, self.tracker.max_gap)?
             .and_then(|(id, f, l, d, n, h)| {
                 let old: String = tx.query_row("SELECT text FROM snapshots WHERE id=?1", [id], |r| r.get(0)).ok()?;
-                Self::merged_text(&old, &c.text).map(|m| (id, f, l, d, n, h, m))
+                Self::merged_text(&old, &c.text, typed.get(&id)).map(|m| (id, f, l, d, n, h, m))
             }) {
             // The page on screen kept changing (live transcript, chat, captions): update that row
             // instead of storing a near-copy every poll. Viewing time continues across the change.
@@ -1177,22 +1183,42 @@ impl Store {
             RecordResult { snapshot_id: id, surface_id, is_new: true, text_changed: true, stats }
         };
         tx.commit()?;
+        if c.typed.is_empty() {
+            typed.remove(&result.snapshot_id);
+        } else {
+            typed.insert(result.snapshot_id, c.typed.clone());
+        }
         Ok(result)
     }
 
     /// The text to keep when a page is updated in place: the new text, with the meaningful lines
     /// that dropped out of the old one kept on top in their order (people who left a call, chat
-    /// messages scrolled off the top). Bare numbers, clock times and "N minutes ago" are not kept.
+    /// messages scrolled off the top, with who wrote them and when). Bare numbers, clock times and
+    /// "N minutes ago" are not kept by themselves,
+    /// nor what was in a message box (`typed`): it was deleted or sent, and a sent message shows in the chat.
     /// None when the result would grow past MERGED_MAX: then the old version stays its own row.
-    fn merged_text(old: &str, new: &str) -> Option<String> {
+    fn merged_text(old: &str, new: &str, typed: Option<&Vec<String>>) -> Option<String> {
         let now: std::collections::HashSet<&str> = new.lines().map(str::trim).collect();
         let mut seen = std::collections::HashSet::new();
         // A line that is the start of a current one, or the reverse, was being typed or edited.
         let edited = |l: &str| now.iter().any(|n| n.chars().count() >= 3 && (n.starts_with(l) || l.starts_with(n)));
-        let kept: Vec<&str> = old.lines().map(str::trim).filter(|l| {
-            !now.contains(l) && l.split_whitespace().count() >= 2 && !crate::normalize::is_volatile_line(l)
-                && !edited(l) && seen.insert(*l)
-        }).collect();
+        let was: Vec<&str> = old.lines().map(str::trim).collect();
+        let mut times: HashMap<&str, usize> = HashMap::new();
+        was.iter().for_each(|l| *times.entry(l).or_default() += 1);
+        let clock = |l: &str| crate::normalize::is_volatile_line(l);
+        let mut keep = vec![false; was.len()];
+        for (i, l) in was.iter().enumerate() {
+            keep[i] = !now.contains(l) && l.split_whitespace().count() >= 2 && !clock(l)
+                && !edited(l) && !typed.is_some_and(|t| t.iter().any(|x| x == l)) && seen.insert(*l);
+            // Who wrote it and when stand above a chat message, and are still on screen for others.
+            if keep[i] && i > 0 && !was[i - 1].is_empty() && (clock(was[i - 1]) || times[was[i - 1]] > 1) {
+                keep[i - 1] = true;
+                if i > 1 && clock(was[i - 1]) && !was[i - 2].is_empty() && !clock(was[i - 2]) && was[i - 2].split_whitespace().count() <= 6 {
+                    keep[i - 2] = true;
+                }
+            }
+        }
+        let kept: Vec<&str> = was.iter().zip(&keep).filter(|(_, k)| **k).map(|(l, _)| *l).collect();
         if kept.is_empty() {
             return Some(new.to_string());
         }

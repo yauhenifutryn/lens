@@ -46,13 +46,8 @@ const EMPTY_TITLES: &[&str] = &["untitled", "about:blank", "new tab", "start pag
 
 /// "Partner brief | OpenAI - Google Chrome - Jenya (Work)" -> "Partner brief | OpenAI".
 pub fn clean_title(app: &str, title: &str) -> String {
-    let mut t = title.trim();
-    // Unread counts: "(3) general".
-    let unread = t.strip_prefix('(').and_then(|r| r.split_once(") "));
-    if let Some((_, after)) = unread.filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '+')) {
-        t = after;
-    }
-    let mut out = t.to_string();
+    // Without unread counts: "(3) general", "general - 2 new items - Slack".
+    let mut out = crate::normalize::normalize_title(title);
     for sep in [" - ", " — ", " – "] {
         let needle = format!("{sep}{app}");
         if let Some(i) = out.find(&needle) {

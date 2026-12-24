@@ -169,3 +169,11 @@ fn summaries_match_any_form_of_the_words() {
     assert!(!summary_matches(&b, "budget"));
     assert!(summary_matches(&b, "invoice accountant budget"), "most of 3+ words is enough");
 }
+
+#[test]
+fn a_slack_channel_has_one_title_whatever_is_unread() {
+    use lens_core::digest::clean_title;
+    assert_eq!(clean_title("Slack", "general (Channel) - Team - 2 new items - Slack"), clean_title("Slack", "general (Channel) - Team - Slack"));
+    assert_eq!(clean_title("Safari", "general (Channel) - Team - 1 new item - Slack"), "general (Channel) - Team - Slack");
+    assert_eq!(clean_title("Safari", "What's new items list"), "What's new items list");
+}

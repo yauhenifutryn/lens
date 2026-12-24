@@ -273,6 +273,106 @@ pub fn passage(text: &str, query: &str, max: usize) -> Option<String> {
     Some(format!("{}{}{}", if a > 0 { "…" } else { "" }, body, if b < chars.len() { "…" } else { "" }))
 }
 
+/// Longest block of lines an excerpt takes around a match.
+const BLOCK: usize = 500;
+
+/// About `max` characters of a page, in page order with "[…]" where lines are left out: its end (the
+/// newest messages of a chat) and the blocks of lines with the most of the query's words. Among
+/// equals the later block wins, since the newer line is the one that still holds. A page that fits is
+/// returned whole.
+pub fn excerpt(text: &str, query: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    // Lines, long ones in pieces. The flag says that the piece starts a line.
+    let piece = (max / 4).clamp(40, 300);
+    let mut parts: Vec<(String, bool)> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut cur = String::new();
+        let mut first = true;
+        for w in line.split_whitespace() {
+            if !cur.is_empty() && cur.chars().count() + w.chars().count() >= piece {
+                parts.push((std::mem::take(&mut cur), first));
+                first = false;
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.extend(w.chars().take(piece));
+        }
+        parts.push((cur, first));
+    }
+    let size: Vec<usize> = parts.iter().map(|(p, _)| p.chars().count() + 1).collect();
+    let mut stems = query_stems(query);
+    stems.retain(|(s, _)| s.chars().count() >= 3 && !STOPWORDS.contains(&s.as_str()));
+    let words: Vec<Vec<usize>> = parts.iter().map(|(p, _)| {
+        let folded = fold(p);
+        let ws: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).collect();
+        (0..stems.len()).filter(|&k| ws.iter().any(|w| if stems[k].1 { w.starts_with(stems[k].0.as_str()) } else { *w == stems[k].0 })).collect()
+    }).collect();
+    let mut keep = vec![false; parts.len()];
+    let mut left = max;
+    // The end first.
+    let mut from = parts.len();
+    while from > 0 && max - left + size[from - 1] <= max / 3 {
+        from -= 1;
+        left -= size[from];
+        keep[from] = true;
+    }
+    // Then the best blocks: words not covered yet count first, then all words.
+    let mut covered = vec![false; stems.len()];
+    loop {
+        let mut best: Option<((usize, usize), usize, usize)> = None;
+        for i in (0..parts.len()).filter(|&i| !keep[i] && !words[i].is_empty()) {
+            // The line before a match often says who spoke.
+            let a = if i > 0 && !keep[i - 1] { i - 1 } else { i };
+            let (mut b, mut used) = (a, 0);
+            let mut found = std::collections::BTreeSet::<usize>::new();
+            while b < parts.len() && !keep[b] && used + size[b] <= BLOCK.min(left) {
+                used += size[b];
+                found.extend(&words[b]);
+                b += 1;
+            }
+            let score = (found.iter().filter(|k| !covered[**k]).count(), found.len());
+            if score.1 > 0 && best.is_none_or(|(s, ..)| score >= s) {
+                best = Some((score, a, b));
+            }
+        }
+        let Some((_, a, b)) = best else { break };
+        for i in a..b {
+            keep[i] = true;
+            left -= size[i];
+            words[i].iter().for_each(|&k| covered[k] = true);
+        }
+    }
+    // What is left goes to the lines before the end.
+    for i in (0..parts.len()).rev() {
+        if keep[i] {
+            continue;
+        }
+        if size[i] > left {
+            break;
+        }
+        left -= size[i];
+        keep[i] = true;
+    }
+    let mut out = String::new();
+    let mut prev: Option<usize> = None;
+    for i in (0..parts.len()).filter(|&i| keep[i]) {
+        match prev {
+            Some(p) if p + 1 == i => out.push(if parts[i].1 { '\n' } else { ' ' }),
+            None if i == 0 => {}
+            _ => out.push_str(if out.is_empty() { "[…]\n" } else { "\n[…]\n" }),
+        }
+        out.push_str(&parts[i].0);
+        prev = Some(i);
+    }
+    if prev.is_some_and(|p| p + 1 < parts.len()) {
+        out.push_str("\n[…]");
+    }
+    out
+}
+
 /// How many of the query's own words (common ones left out) occur in `text`, in any form.
 pub fn words_found(text: &str, query: &str) -> usize {
     let stems: Vec<(String, bool)> = query_stems(query).into_iter().filter(|(s, _)| s.chars().count() >= 3 && !STOPWORDS.contains(&s.as_str())).collect();

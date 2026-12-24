@@ -39,6 +39,8 @@ struct SessionMeta {
 
 /// How long after typing stops a message may still show up in the conversation as sent.
 const SEEN_SENT_WINDOW: f64 = 180.0;
+/// More text than this in a window's editable fields is a document, not a message being written.
+const MESSAGE_MAX: usize = 2000;
 /// A sent message is on screen this long after its box emptied.
 const SENT_SHOWS_S: f64 = 3.0;
 
@@ -394,6 +396,14 @@ impl<R: Reader> Engine<R> {
         };
         let (hash_base, _) = self.redact(&clean_lines(&read.lines_without_focused));
         let focused_name = read.focused.as_ref().and_then(|f| f.name.as_deref()).map(|n| self.redact(n).0);
+        // What is in message boxes: the lines not shown outside editable fields. A long text is a
+        // document, whose lines also leave the screen by scrolling.
+        let (shown, _) = self.redact(&clean_lines(&read.lines_static));
+        let shown: std::collections::HashSet<&str> = shown.lines().map(str::trim).collect();
+        let mut typed: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !shown.contains(l)).map(String::from).collect();
+        if typed.iter().map(|l| l.chars().count()).sum::<usize>() > MESSAGE_MAX {
+            typed.clear();
+        }
 
         if self.last_bundle.as_deref() != Some(app.bundle_id.as_str()) {
             let from = self.last_bundle.replace(app.bundle_id.clone());
@@ -411,6 +421,7 @@ impl<R: Reader> Engine<R> {
             trigger_at,
             capture_ms: read.elapsed_ms,
             redactions,
+            typed,
         };
         let r = match self.store.record_snapshot(&input, now) {
             Ok(r) => r,

@@ -174,3 +174,25 @@ fn a_passage_centres_on_the_line_that_holds_the_words_together() {
     let p = lens_core::visits::passage(&text, "partner budget", 300).unwrap();
     assert!(p.contains("budget talk"), "{p}");
 }
+
+#[test]
+fn an_excerpt_holds_the_matching_parts_and_the_newest_end() {
+    use lens_core::visits::excerpt;
+    let mut lines: Vec<String> = (0..200).map(|i| format!("Kim: small talk number {i} about nothing much")).collect();
+    lines[10] = "Kim: the boiler inspection is booked with Nordgas".into();
+    lines[120] = "Kim: Nordgas moved the inspection, the boiler man comes on the ninth".into();
+    lines[199] = "Kim: see you at lunch".into();
+    let e = excerpt(&lines.join("\n"), "boiler inspection nordgas", 900);
+    assert!(e.chars().count() <= 960, "{}", e.chars().count());
+    assert!(e.contains("comes on the ninth") && e.contains("is booked with"), "both places: {e}");
+    assert!(e.ends_with("see you at lunch"), "and the end: {e}");
+    assert!(e.find("is booked").unwrap() < e.find("on the ninth").unwrap() && e.contains("[…]"), "in page order: {e}");
+    // Room for one place only: the newer of two that match equally.
+    let e = excerpt(&lines.join("\n"), "boiler inspection nordgas", 260);
+    assert!(e.contains("on the ninth") && !e.contains("is booked with"), "{e}");
+    assert_eq!(excerpt("a short page\nwith two lines", "boiler", 900), "a short page\nwith two lines", "a page that fits is whole");
+    // One paragraph longer than the room is cut to the part that matters.
+    let long = format!("{} the boiler code is on the fridge {}", "filler words here ".repeat(200), "more filler ".repeat(200));
+    let e = excerpt(&long, "boiler code", 600);
+    assert!(e.contains("boiler code is on the fridge") && e.chars().count() <= 660, "{e}");
+}

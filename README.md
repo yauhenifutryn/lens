@@ -55,6 +55,7 @@ Cursor in a text field (Gmail, Slack, LinkedIn, Notes, anything), press ⌃⌥K.
 - **Length fits the place.** A chat reply stays a sentence or two. An email, or a prompt to an AI assistant, can be a few paragraphs when the context calls for it.
 - **It doesn't repeat you.** It knows which messages you already sent, and if a draft repeats one, it asks again. A draft of its own that you delete, and the hint it replaces, never count as sent.
 - **It knows what you've been working on with them.** Replying to someone, it sees your recent work that shares their name, company or topic (what you wrote first) and any meeting with them on screen, and can mention it briefly. Unrelated work stays out.
+- **It looks up what they ask for.** When the newest message asks about something you saw in the last 90 days, it finds that page and quotes the part that answers.
 - **It writes like you.** For messages to people it looks at a few of your real messages from similar places, and at a short note on how you write that it learns from the drafts you edit before sending (never from your typos, and never from what you type to AI assistants). The note is in the dashboard under Health, where you can edit it.
 - It never sends anything. Key press to text in the field takes about 2 to 4 seconds.
 

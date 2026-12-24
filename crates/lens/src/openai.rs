@@ -2,6 +2,7 @@
 //! The API key is read from a file at call time and never logged.
 
 use lens_core::fill::{build_messages, clean_draft, FieldTarget, FillSettings};
+use lens_core::store::HitKind;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -53,7 +54,8 @@ pub fn context(s: &FillSettings) -> Value {
             if Some(x.id) == front_id || !seen.insert((x.app_name.clone(), x.window_title.clone())) {
                 continue;
             }
-            let text: String = crate::mcp::clean_text(&store, &mut chrome, &x.app_name, &x.text).chars().take(2000).collect();
+            // Top and end: the newest messages of a chat are at the bottom.
+            let text = lens_core::visits::head_tail(&crate::mcp::clean_text(&store, &mut chrome, &x.app_name, &x.text), 500, 1500);
             pages.push(json!({ "app": x.app_name, "title": x.window_title, "url": x.url, "text": text }));
             if pages.len() == 3 {
                 break;
@@ -68,12 +70,13 @@ pub fn context(s: &FillSettings) -> Value {
         t
     }).collect();
     let voice = voice(&base["in_front"]);
-    json!({
+    let mut ctx = json!({
         "now": base["now"],
         "in_front": base["in_front"],
         "typing": typing,
         "you_already_sent": already_sent(&base["in_front"]),
-        "related_work": related_work(&base["in_front"], s.user_name.as_deref()),
+        "related_work": [],
+        "looked_up": [],
         "voice_samples": voice["samples"],
         "voice_note": voice["note"],
         "voice_corrections": voice["corrections"],
@@ -81,7 +84,9 @@ pub fn context(s: &FillSettings) -> Value {
         "background_other_windows": pages,
         "recent_surfaces": base["recent_surfaces"],
         "events": events,
-    })
+    });
+    add_pages(&mut ctx, s);
+    ctx
 }
 
 /// One chat completion with the fill's model, key and timeout. Returns the response body and
@@ -154,46 +159,133 @@ fn voice(front: &Value) -> Value {
     })
 }
 
-/// The user's recent work (3 days) that shares names, organisations or topics with the window in
-/// front: what they typed first, then pages they worked on, then pages they read, each with a
-/// passage. Lets a reply to someone mention the work done for them (see lens_core::fill::rank_related).
-fn related_work(front: &Value, user_name: Option<&str>) -> Vec<Value> {
-    let (Some(app), Some(title)) = (front["app"].as_str(), front["title"].as_str()) else { return vec![] };
-    let terms = lens_core::fill::related_terms(&lens_core::digest::clean_title(app, title), front["text"].as_str().unwrap_or(""), 12);
-    let mut terms = lens_core::fill::without_user_name(terms, user_name);
+/// Adds the pages seen before that matter here, each quoted as far as the prompt has room:
+/// - related_work: the last 3 days' work that shares names, organisations or topics with the window in
+///   front: what the user typed first, then pages they worked on, then pages they read. Lets a reply
+///   to someone mention the work done for them (see lens_core::fill::rank_related);
+/// - looked_up: pages of the last 90 days found by the words of the newest message, for when it asks
+///   for something the user saw before.
+fn add_pages(ctx: &mut Value, s: &FillSettings) {
+    let front = ctx["in_front"].clone();
+    let (Some(app), Some(title)) = (front["app"].as_str(), front["title"].as_str()) else { return };
+    let Ok(store) = lens_core::store::Store::open_read_only(&lens_core::config::Paths::database()) else { return };
+    let text = front["text"].as_str().unwrap_or("");
+    let terms = lens_core::fill::related_terms(&lens_core::digest::clean_title(app, title), text, 12);
+    let mut terms = lens_core::fill::without_user_name(terms, s.user_name.as_deref());
     terms.truncate(8);
-    let Ok(store) = lens_core::store::Store::open_read_only(&lens_core::config::Paths::database()) else { return vec![] };
-    let since = lens_core::now() - 3.0 * 86400.0;
-    let hits = store.search_any(&terms, since, 60).unwrap_or_default();
+    let typed = ctx["typing"].as_array().into_iter().flatten()
+        .find(|t| t["app"] == front["app"] && t["title"] == front["title"] && t["already_sent"] != true)
+        .and_then(|t| t["after"].as_str()).unwrap_or("");
+    // The last lines alone, then with what was said just before: a short question drowns in the talk
+    // around it, a long message has its question anywhere.
+    let asked = [200, 600].map(|n| lens_core::fill::without_user_name(lens_core::fill::newest_words(text, typed, n), s.user_name.as_deref()));
+
+    let now = lens_core::now();
+    let front_surface = front["snapshot_id"].as_i64().and_then(|id| store.snapshot(id).ok().flatten()).map(|x| (x.app_name, x.window_title));
+    // Titles without unread counts and the like: one channel is one page.
+    let page = |a: &str, t: &str| (a.to_string(), match lens_core::digest::clean_title(a, t) { c if c.is_empty() => t.to_string(), c => c });
+    let front_pages = [Some(page(app, title)), front_surface.map(|(a, t)| page(&a, &t))];
+    let in_front = |a: &str, t: &str| front_pages.contains(&Some(page(a, t)));
+    let mut pages = Pages { store: &store, chrome: Default::default(), query: [asked[1].clone(), terms.clone()].concat().join(" ") };
+
+    let since = now - 3.0 * 86400.0;
     let worked = store.typed_surfaces(since).unwrap_or_default();
-    let front_id = front["snapshot_id"].as_i64();
-    let front_surface = front_id.and_then(|id| store.snapshot(id).ok().flatten()).map(|x| (x.app_name, x.window_title));
-    let mut chrome = std::collections::HashMap::new();
     let mut cands = Vec::new();
-    for h in hits {
-        if (h.app_name == app && h.window_title == title) || front_surface.as_ref().is_some_and(|(a, t)| *a == h.app_name && *t == h.window_title) {
-            continue;
-        }
-        let (text, typed) = match h.kind {
-            lens_core::store::HitKind::Edit => match store.edit(h.id) {
-                Ok(Some(e)) => (e.after, true),
-                _ => continue,
-            },
-            lens_core::store::HitKind::Snapshot => match store.snapshot(h.id) {
-                Ok(Some(x)) => (crate::mcp::clean_text(&store, &mut chrome, &x.app_name, &x.text), false),
-                _ => continue,
-            },
-        };
+    for h in store.search_any(&terms, since, 60).unwrap_or_default().into_iter().filter(|h| !in_front(&h.app_name, &h.window_title)) {
+        let typed = h.kind == HitKind::Edit;
+        let Some(text) = pages.text(h.id, typed) else { continue };
         let worked_on = h.surface_id.is_some_and(|id| worked.contains(&id));
-        cands.push(lens_core::fill::RelatedCandidate { app: h.app_name, title: h.window_title, url: h.url, at: h.last_seen, text, typed, worked_on });
+        cands.push(lens_core::fill::RelatedCandidate { id: h.id, app: h.app_name, title: h.window_title, url: h.url, at: h.last_seen, text, typed, worked_on });
     }
-    lens_core::fill::rank_related(cands, &terms, 6).into_iter().map(|r| {
-        let mut v = json!({ "app": r.app, "title": r.title, "seen": crate::mcp::when(r.at), "passage": r.passage, "yours": r.yours });
+    let related = lens_core::fill::rank_related(cands, &terms, 6);
+    let mut room = lens_core::fill::room(ctx, "related_work", &["related_work", "looked_up"], s.max_context_chars);
+    let mut out = Vec::new();
+    for r in &related {
+        let mut v = json!({ "app": r.app, "title": r.title, "seen": crate::mcp::when(r.at), "yours": r.yours });
         if r.schedule {
             v["schedule"] = json!(true);
         }
-        v
-    }).collect()
+        if !pages.quote(&mut v, r.id, r.typed, &mut room) {
+            break;
+        }
+        out.push(v);
+    }
+    let known: std::collections::HashSet<(String, String)> = related.iter().take(out.len()).map(|r| page(&r.app, &r.title)).collect();
+    ctx["related_work"] = json!(out);
+
+    let mut seen = known;
+    let mut found = Vec::new();
+    for words in &asked {
+        let hits: Vec<_> = store.search_any(words, now - 90.0 * 86400.0, 40).unwrap_or_default().into_iter()
+            .filter(|h| h.kind == HitKind::Snapshot && !in_front(&h.app_name, &h.window_title)).collect();
+        // One word in common is chance, unless it is all there is to look for.
+        let (query, need) = (words.join(" "), words.len().min(2));
+        let shares = |h: &lens_core::store::SearchHit| store.snapshot(h.id).ok().flatten()
+            .is_some_and(|x| lens_core::visits::words_found(&format!("{}\n{}", x.window_title, x.text), &query) >= need);
+        let best = lens_core::fill::pick_looked_up(&hits, |h| page(&h.app_name, &h.window_title), |h| h.rank, 3);
+        found.extend(best.into_iter().filter(|h| shares(h) && seen.insert(page(&h.app_name, &h.window_title))).cloned());
+    }
+    let mut room = lens_core::fill::room(ctx, "looked_up", &["looked_up"], s.max_context_chars);
+    let mut out = Vec::new();
+    for h in found {
+        let mut v = json!({ "app": h.app_name, "title": h.window_title, "seen": crate::mcp::when(h.last_seen) });
+        if !pages.quote(&mut v, h.id, false, &mut room) {
+            break;
+        }
+        out.push(v);
+    }
+    ctx["looked_up"] = json!(out);
+}
+
+/// Quotes stored pages for the prompt.
+struct Pages<'a> {
+    store: &'a lens_core::store::Store,
+    chrome: std::collections::HashMap<String, lens_core::boilerplate::Boilerplate>,
+    query: String,
+}
+
+impl Pages<'_> {
+    fn text(&mut self, id: i64, typed: bool) -> Option<String> {
+        if typed {
+            return Some(self.store.edit(id).ok()??.after);
+        }
+        let x = self.store.snapshot(id).ok()??;
+        Some(crate::mcp::clean_text(self.store, &mut self.chrome, &x.app_name, &x.text))
+    }
+
+    /// Adds the page's text to `v`, using at most two fifths of `room` (the best pages come first and
+    /// get the most) and taking what it used from it. A page read by scrolling is stored in pieces:
+    /// its newest one, then the lines only earlier ones hold. False when no room is left.
+    fn quote(&mut self, v: &mut Value, id: i64, typed: bool, room: &mut usize) -> bool {
+        const LEAST: usize = 300;
+        let size = |v: &Value| v.to_string().chars().count() + 1;
+        let max = (*room * 2 / 5).max(LEAST).min(room.saturating_sub(size(v) + 60));
+        if max < LEAST {
+            return false;
+        }
+        let versions = if typed { vec![] } else { self.store.page_versions(id, 12).unwrap_or_default() };
+        let latest = versions.last().map_or(id, |x| x.id);
+        let Some(text) = self.text(latest, typed) else { return true };
+        let quoted = lens_core::visits::excerpt(&text, &self.query, max);
+        let left = max.saturating_sub(quoted.chars().count());
+        v["passage"] = json!(quoted);
+        if left >= LEAST {
+            let mut before: Vec<(f64, String)> = Vec::new();
+            if !versions.iter().any(|x| x.id == id) && !typed {
+                before.extend(self.text(id, false).map(|t| (0.0, t)));
+            }
+            for x in versions.iter().filter(|x| x.id != latest) {
+                before.extend(self.text(x.id, false).map(|t| (x.first_seen, t)));
+            }
+            let pairs: Vec<(f64, &str)> = before.iter().map(|(at, t)| (*at, t.as_str())).collect();
+            let gone = lens_core::visits::earlier_lines(&pairs, &text).into_iter().map(|(_, _, l)| l).collect::<Vec<_>>().join("\n");
+            if lens_core::visits::words_found(&gone, &self.query) > 0 {
+                v["earlier_on_page"] = json!(lens_core::visits::excerpt(&gone, &self.query, left));
+            }
+        }
+        *room = room.saturating_sub(size(v));
+        true
+    }
 }
 
 pub fn draft(field: &FieldTarget, ctx: &Value, s: &FillSettings) -> Result<Draft, String> {
