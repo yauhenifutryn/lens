@@ -178,10 +178,22 @@ pub fn is_generic_title(app: &str, title: &str) -> bool {
 }
 
 /// The name to file a window under: its title, or the title of the page in it when the window only
-/// says the app's name (every Claude window is called "Claude").
-pub fn window_name(app: &str, window_title: &str, page_title: Option<&str>) -> String {
-    match page_title {
-        Some(p) if is_generic_title(app, window_title) && !p.trim().is_empty() => p.trim().to_string(),
+/// says the app's name (every Claude window is called "Claude"). With `page_first` the page's title
+/// wins whenever it says more than the app's name: in a desktop app that shows web pages it changes
+/// together with the address, while the window may already carry the name of the next page.
+pub fn window_name(app: &str, window_title: &str, page_title: Option<&str>, page_first: bool) -> String {
+    match page_title.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) if is_generic_title(app, window_title) || (page_first && !is_generic_title(app, p)) => p.to_string(),
         _ => window_title.to_string(),
     }
+}
+
+/// The chat open in an app whose window is only ever called after the app (WhatsApp): the call button
+/// in the chat's header says whom it calls. English labels only; otherwise the app's name stays.
+pub fn open_chat(lines: &[String]) -> Option<String> {
+    const CALL: &[&str] = &["Start video call with ", "Start voice call with ", "Open call dropdown menu with "];
+    lines.iter().rev().find_map(|l| {
+        let l = strip_invisible(l);
+        CALL.iter().find_map(|c| l.trim().strip_prefix(c)).map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+    })
 }

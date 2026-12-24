@@ -66,6 +66,23 @@ pub fn clean_text(s: &Store, cache: &mut std::collections::HashMap<String, lens_
     bp.strip(text)
 }
 
+/// A page's text to quote for `query`, and whether the words are only in a list beside the page (the
+/// app's other chats or channels). The page itself is quoted when it holds at least half as many of
+/// the words as the lists do.
+fn quotable(s: &Store, cache: &mut std::collections::HashMap<String, lens_core::boilerplate::Boilerplate>,
+            x: &lens_core::store::SnapshotRow, query: &str) -> (String, bool) {
+    use lens_core::visits::words_found;
+    let clean = clean_text(s, cache, &x.app_name, &x.text);
+    let body = cache[&x.app_name].body(&clean);
+    let all = words_found(&clean, query);
+    let own = words_found(&body, query);
+    if own * 2 >= all.max(1) {
+        return (body, false);
+    }
+    let named = words_found(&x.window_title, query) * 2 >= all.max(1);
+    (clean, all > 0 && !named)
+}
+
 /// Hour, day and week summaries that mention the query (newest first, at most 4), so "when was I
 /// doing X" lands on the period at once. None when an app or site narrows the search.
 fn matching_summaries(s: &Store, query: &str, f: &SearchFilter) -> Vec<Value> {
@@ -655,7 +672,7 @@ Matching is forgiving: every word first, then other forms of the words, then mos
 One hit per page or window: `versions` is how many snapshots of it matched, and first_seen/last_seen span them; \
 the hit shows its latest matching version, and `earlier` the best match of an earlier version when it differs. \
 Every hit has a `passage` (the part of the text with the most query words; long on the first hits, so they often answer \
-the question by themselves). For typing hits the id is the edit_id. Narrow with app, domain, since, until; \
+the question by themselves); beside_page: the words are only in a list next to the page (other chats, channels), not in it. For typing hits the id is the edit_id. Narrow with app, domain, since, until; \
 sort='newest' for the latest mention. Typing hits (kind edit) give the typed text and what became of it, so no other call is needed to confirm a send: \
 status sent (seen_in_chat: the text was then on screen in that app), sent later (an earlier version of a message that went \
 out at sent_at), not sent, search or form; removed_before_sending is a passage taken out first. not_captured: a gap right \
@@ -678,6 +695,14 @@ For a long page or document, open get_snapshot with around= the same words; befo
                 return Ok(json!({ "hits": [], "summaries": summaries, "hint": search_hint(&s, &a.query, &f) }));
             }
             let mut chrome = std::collections::HashMap::new();
+            // Pages that only list something by that name beside them come after the ones about it.
+            let pages: std::collections::HashMap<i64, (String, bool)> = hits.iter().filter(|h| h.outcome.is_none())
+                .filter_map(|h| s.snapshot(h.id).ok().flatten()).map(|x| (x.id, quotable(&s, &mut chrome, &x, &a.query))).collect();
+            let listed = |h: &lens_core::store::SearchHit| h.outcome.is_none() && pages.get(&h.id).is_some_and(|p| p.1);
+            let mut hits = hits;
+            if !f.newest_first {
+                hits.sort_by_key(listed);
+            }
             // Summaries first: they are short, and a client that cuts the answer cuts its end.
             Ok(json!({ "summaries": summaries, "hits": hits.iter().enumerate().map(|(rank, h)| {
                 let show = passage_chars(rank);
@@ -713,12 +738,16 @@ For a long page or document, open get_snapshot with around= the same words; befo
                         v["chars"] = json!(full.after.chars().count());
                         v["clipped"] = json!("full text: get_snapshot edit_ids");
                     }
-                } else if let Ok(Some(x)) = s.snapshot(h.id)
-                    && let Some(p) = lens_core::visits::passage(&clean_text(&s, &mut chrome, &x.app_name, &x.text), &a.query, show)
+                } else if let Some((text, listed)) = pages.get(&h.id)
+                    && let Some(p) = lens_core::visits::passage(text, &a.query, if *listed { show.min(350) } else { show })
                 {
+                    if *listed {
+                        v["beside_page"] = json!(true);
+                    }
                     // The page changed between versions: the best match of an earlier one too.
                     if rank < 8 && let Some(e) = h.earlier_id.and_then(|e| s.snapshot(e).ok().flatten())
-                        && let Some(ep) = lens_core::visits::passage(&clean_text(&s, &mut chrome, &e.app_name, &e.text), &a.query, 350)
+                        && let (text, false) = quotable(&s, &mut chrome, &e, &a.query)
+                        && let Some(ep) = lens_core::visits::passage(&text, &a.query, 350)
                         && ep != p
                     {
                         v["earlier"] = json!({ "id": e.id, "last_seen": when(e.last_seen), "passage": ep });

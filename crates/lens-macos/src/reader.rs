@@ -1,7 +1,7 @@
 //! `Reader` for macOS: reads the frontmost window's text through the Accessibility API.
 
 use crate::ax::{self, cfstr};
-use lens_core::normalize::window_name;
+use lens_core::normalize::{open_chat, window_name};
 use lens_core::platform::{AppInfo, FieldRead, FocusInfo, Limits, Reader, WindowRead};
 use lens_core::privacy::{is_browser, EDITABLE_ROLES};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
@@ -420,7 +420,9 @@ impl Reader for MacReader {
         let title = ax::string_attr(&win, &self.names.title).unwrap_or_default();
         let focused = ax::element_attr(&app_el, &self.names.focused_element);
         let mut read = self.walk(&win, focused.as_deref(), limits);
-        read.title = window_name(&app.name, &title, read.page_title.as_deref());
+        let page_first = !is_browser(&app.bundle_id) && read.url.as_deref().is_some_and(|u| u.starts_with("http"));
+        let name = read.page_title.clone().or_else(|| open_chat(&read.lines));
+        read.title = window_name(&app.name, &title, name.as_deref(), page_first);
         if is_browser(&app.bundle_id) && read.url.is_none() {
             read.url = self.address_bar_url(&win);
         }

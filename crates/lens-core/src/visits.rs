@@ -273,6 +273,13 @@ pub fn passage(text: &str, query: &str, max: usize) -> Option<String> {
     Some(format!("{}{}{}", if a > 0 { "…" } else { "" }, body, if b < chars.len() { "…" } else { "" }))
 }
 
+/// How many of the query's own words (common ones left out) occur in `text`, in any form.
+pub fn words_found(text: &str, query: &str) -> usize {
+    let stems: Vec<(String, bool)> = query_stems(query).into_iter().filter(|(s, _)| s.chars().count() >= 3 && !STOPWORDS.contains(&s.as_str())).collect();
+    let words: std::collections::HashSet<String> = fold(text).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
+    stems.iter().filter(|(s, prefix)| if *prefix { words.iter().any(|w| w.starts_with(s.as_str())) } else { words.contains(s) }).count()
+}
+
 /// The passage for `query` with its words in [brackets], or the start of the text when none occurs
 /// (the match was in the title or address).
 pub fn snippet(text: &str, query: &str, max: usize) -> String {

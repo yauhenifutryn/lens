@@ -106,6 +106,7 @@ Edit `config.json` in the data folder, then run `lens stop` and `lens start`.
 - App chrome: menu and button labels that appear in most of an app's different windows ("Hide sidebar", "Back", "Send") are learned per app and left out of what goes to the model and to MCP clients (about 28% of Claude's captured text, 11% of Safari's). The stored text stays complete.
 - Changing pages (live transcripts, chats, captions): while the same window keeps changing and still holds most of its earlier lines, Lens updates one snapshot in place instead of storing a copy every 1.5 s.
 - Sites: sign-in and password-manager domains are skipped in browsers.
+- Names: a window is filed under its title, a web page under its address. An app whose window only ever says its own name (WhatsApp) is filed under the open chat, read from the call button in its header (English labels only).
 - Never stored: password fields. Private and Incognito windows are skipped, as are windows whose titles match denied patterns. A locked screen pauses capture.
 - Redacted before storage: API keys and tokens (OpenAI, Anthropic, AWS, GitHub, Slack, Stripe, Google), JWTs, bearer headers, `secret=` assignments, private keys, Luhn-valid card numbers, and sensitive URL query values.
 - The log (`daemon.log`) holds only metadata (app bundle ids, counts, timings), never captured text.

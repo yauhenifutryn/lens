@@ -138,9 +138,22 @@ fn an_app_whose_address_never_changes_tells_its_chats_apart_by_title() {
 #[test]
 fn a_window_named_after_its_app_takes_the_name_of_the_page_in_it() {
     use lens_core::normalize::window_name;
-    assert_eq!(window_name("Claude", "Claude", Some("Trip plan - Claude Code")), "Trip plan - Claude Code");
-    assert_eq!(window_name("Claude", "", Some("Trip plan")), "Trip plan");
-    assert_eq!(window_name("Claude", "Claude", None), "Claude");
-    assert_eq!(window_name("Claude", "Claude", Some("Claude")), "Claude");
-    assert_eq!(window_name("Safari", "Docs", Some("Another frame")), "Docs", "a real title stays");
+    assert_eq!(window_name("Claude", "Claude", Some("Trip plan - Claude Code"), false), "Trip plan - Claude Code");
+    assert_eq!(window_name("Claude", "", Some("Trip plan"), false), "Trip plan");
+    assert_eq!(window_name("Claude", "Claude", None, false), "Claude");
+    assert_eq!(window_name("Claude", "Claude", Some("Claude"), false), "Claude");
+    assert_eq!(window_name("Safari", "Docs", Some("Another frame"), false), "Docs", "a real title stays");
+    // Leaving a chat, the window is already called after the next one; the page is not.
+    assert_eq!(window_name("Claude", "Rome trip — Claude", Some("Trip plan - Claude Code"), true), "Trip plan - Claude Code");
+    assert_eq!(window_name("Claude", "Rome trip — Claude", Some("Claude"), true), "Rome trip — Claude");
+    assert_eq!(window_name("Claude", "Rome trip — Claude", None, true), "Rome trip — Claude");
+}
+
+#[test]
+fn a_chat_app_that_never_names_its_window_is_filed_under_the_open_chat() {
+    use lens_core::normalize::open_chat;
+    let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(open_chat(&own(&["\u{200e}Chats, 4", "Anna Nowak", "\u{200e}Start video call with Anna Nowak", "\u{200e}Start voice call with Anna Nowak", "\u{200e}More"])).as_deref(), Some("Anna Nowak"));
+    assert_eq!(open_chat(&own(&["\u{200e}Open call dropdown menu with General | Club", "\u{200e}message, hi"])).as_deref(), Some("General | Club"));
+    assert_eq!(open_chat(&own(&["\u{200e}Chats, 4", "\u{200e}Your message, Start video call with Anna when ready", "Call with Ben"])), None, "a message is not the header");
 }

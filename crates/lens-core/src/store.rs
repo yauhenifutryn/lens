@@ -1391,14 +1391,14 @@ impl Store {
         st.query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     }
 
-    /// The app's chrome lines, learned from the latest text of up to 20 of its distinct windows.
+    /// The app's chrome and list lines, learned from the latest text of its distinct windows.
     pub fn boilerplate_for(&self, app_name: &str) -> Result<crate::boilerplate::Boilerplate> {
         let mut st = self.conn.prepare(
             "SELECT n.text FROM snapshots n JOIN surfaces s ON s.id=n.surface_id
              WHERE s.app_name=?1 AND n.id IN (SELECT max(id) FROM snapshots GROUP BY surface_id)
-             ORDER BY n.last_seen_at DESC LIMIT 20",
+             ORDER BY n.last_seen_at DESC LIMIT ?2",
         )?;
-        let texts: Vec<String> = st.query_map([app_name], |r| r.get(0))?.collect::<Result<_>>()?;
+        let texts: Vec<String> = st.query_map(params![app_name, crate::boilerplate::LIST_SAMPLES as i64], |r| r.get(0))?.collect::<Result<_>>()?;
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         Ok(crate::boilerplate::Boilerplate::learn(&refs))
     }
